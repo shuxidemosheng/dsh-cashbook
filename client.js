@@ -136,33 +136,39 @@ window.__ModuleLoader__.load({
     const KIND_LABEL = { expense: '支出', income: '收入', transfer: '转账' }
 
     /**
-     * 侧边栏小图标组件：接收宿主传入的 { size, active }，用 currentColor 继承宿主图标配色。
-     * 画一个简笔的钱袋/钱包轮廓 + 中间硬币点（24x24 线性图标，适配 16~20px 显示）。
+     * 品牌标志组件（与包根 icon.svg 完全一致的“三卡叠层 ¥”图案，全矢量、透明底）。
+     * 用 React.useId() 生成唯一渐变 id：当页面上同时渲染多个图标时，避免 SVG <linearGradient> 的 id 重名冲突。
      */
-    function SidebarIcon(props) {
-      const size = typeof props?.size === 'number' ? props.size : 18
+    function CashbookMark(props) {
+      const size = typeof props?.size === 'number' ? props.size : 20
+      const gid = React.useId()
       return h(
         'svg',
-        {
-          width: size,
-          height: size,
-          viewBox: '0 0 24 24',
-          fill: 'none',
-          stroke: 'currentColor',
-          strokeWidth: 1.8,
-          strokeLinecap: 'round',
-          strokeLinejoin: 'round',
-          'aria-hidden': 'true',
-        },
-        // 鲸鱼圆润身体弧线 + 尾巴 + 小圆眼，简洁适配侧边栏线条风格
-        h('path', { d: 'M3.5 13.5C3.5 9.5 7.5 7 12 7c4.8 0 8.5 2.6 8.5 6.3 0 3.4-3.4 5.7-8.5 5.7-4.8 0-8.5-2.3-8.5-5.5Z' }),
-        h('path', { d: 'M20 11c1.6-1 2.5-2.5 2.2-4.2-1.4.3-2.4 1.2-2.9 2.2-.5-.9-1.4-1.6-2.5-1.8-.1 1.5.9 3 2.3 3.8' }),
-        h('circle', { cx: '8.2', cy: '12.2', r: '0.7', fill: 'currentColor', stroke: 'none' }),
-        h('path', { d: 'M6.5 15q1.2 1 2.4 0' }),
-        // 右下角小金币圆环与 ¥ 简化两横
-        h('circle', { cx: '17', cy: '16.5', r: '4.6', fill: 'none', strokeWidth: 1.5 }),
-        h('path', { d: 'M15.3 14.6 17 16.4l1.7-1.8M17 16.4v2.4M15.8 17.3h2.4M15.8 18.5h2.4', strokeWidth: 1.2 }),
+        { width: size, height: size, viewBox: '0 0 128 128', 'aria-hidden': 'true', style: { display: 'block', flexShrink: 0 } },
+        h(
+          'defs',
+          null,
+          h('linearGradient', { id: gid, x1: '0', y1: '0', x2: '1', y2: '1' },
+            h('stop', { offset: '0', stopColor: '#4A86FF' }),
+            h('stop', { offset: '1', stopColor: '#1E4FE0' })),
+        ),
+        // 后方两张错位叠放的浅色卡片
+        h('rect', { x: 22, y: 14, width: 86, height: 62, rx: 15, transform: 'rotate(-9 65 45)', fill: '#8FBCFF' }),
+        h('rect', { x: 22, y: 28, width: 86, height: 64, rx: 15, transform: 'rotate(4 65 60)', fill: '#5A93FF' }),
+        // 最前方的深蓝银行卡主体 + 磁条 + 白色 ¥
+        h('rect', { x: 14, y: 50, width: 100, height: 66, rx: 18, fill: `url(#${gid})` }),
+        h('rect', { x: 14, y: 64, width: 100, height: 7, fill: '#173FB5', opacity: 0.55 }),
+        h('path', {
+          d: 'M 51 79 L 62 91 L 73 79 M 62 91 L 62 108 M 54 95 L 70 95 M 54 101 L 70 101',
+          stroke: '#FFFFFF', strokeWidth: 5.5, strokeLinecap: 'round', strokeLinejoin: 'round', fill: 'none',
+        }),
       )
+    }
+
+    /** 侧边栏全彩小图标：接收宿主传入的 { size, active }（20px 左右），直接展示品牌全彩图案。 */
+    function SidebarIcon(props) {
+      const size = typeof props?.size === 'number' ? props.size : 20
+      return h(CashbookMark, { size })
     }
 
     /**
@@ -213,17 +219,9 @@ window.__ModuleLoader__.load({
             'div',
             { style: S.titleWrap },
             h('div', {
-              style: { width: 40, height: 40, borderRadius: 10, overflow: 'hidden', flexShrink: 0, background: '#3B5BFF', display: 'flex', alignItems: 'center', justifyContent: 'center' },
+              style: { width: 44, height: 44, borderRadius: 12, flexShrink: 0, background: 'rgba(128,128,128,0.14)', display: 'flex', alignItems: 'center', justifyContent: 'center' },
             },
-              // 内联复用包内原创小鲸鱼图案的简化版（不依赖外部网络图片）
-              h('svg', { width: 40, height: 40, viewBox: '0 0 128 128' },
-                h('rect', { x: 0, y: 0, width: 128, height: 128, rx: 28, fill: '#3B5BFF' }),
-                h('path', { d: 'M91 58 C101 51 111 40 109 29 C101 31 95 37 92 43 C89 36 84 32 78 31 C77 41 83 51 91 58 Z', fill: '#EFF5FF' }),
-                h('path', { d: 'M25 74 C23 53 43 41 67 41 C91 41 104 53 102 69 C100 85 85 95 63 95 C41 95 27 87 25 74 Z', fill: '#EFF5FF' }),
-                h('circle', { cx: 44, cy: 63, r: 4.5, fill: '#1E293B' }),
-                h('circle', { cx: 89, cy: 90, r: 22, fill: '#FBBF24', stroke: '#FEF3C7', strokeWidth: 3 }),
-                h('path', { d: 'M82 80 L89 88 L96 80 M89 88 L89 99 M83.5 91 L94.5 91 M83.5 95 L94.5 95', stroke: '#7C2D12', strokeWidth: 3.6, strokeLinecap: 'round', fill: 'none' }),
-              ),
+              h(CashbookMark, { size: 34 }),
             ),
             h(
               'div',
