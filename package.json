@@ -1,21 +1,33 @@
 {
   "name": "dsh-cashbook",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "肥鱼钱包（dsh-cashbook）：DeepSeek Harness 本地个人记账、预算与信用卡还款提醒插件",
+  "icon": "icon.svg",
   "type": "module",
   "main": "./index.js",
   "exports": {
     ".": "./index.js",
-    "./core": "./src/store.js"
+    "./client": "./client.js",
+    "./core": "./src/store.js",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
   },
   "files": [
     "index.js",
+    "client.js",
+    "icon.svg",
+    "locale/",
     "cordis.patch.yml",
     "src/"
   ],
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": []
     }
   },
   "engines": {

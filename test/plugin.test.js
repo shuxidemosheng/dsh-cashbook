@@ -24,10 +24,19 @@ import { apply, name, inject, Config } from '../index.js'
 const execCtx = { signal: new AbortController().signal }
 
 /** 构造一个模拟 Cordis ctx，捕获注册的回调与 effect 清理函数。 */
-function createMockCtx() {
+function createMockCtx({ withWebServer = true } = {}) {
   const registeredTools = new Map()
   const listeners = new Map()
   const disposers = []
+  const routes = new Map()
+  const webServerMock = withWebServer
+    ? {
+        register(route) {
+          routes.set(route.path, route)
+          return () => routes.delete(route.path)
+        },
+      }
+    : undefined
   return {
     tools: {
       register(tool) {
@@ -45,6 +54,14 @@ function createMockCtx() {
       const cleanup = fn()
       disposers.push(cleanup)
     },
+    inject(deps, cb) {
+      if (deps.includes('webServer')) {
+        if (webServerMock) cb({ webServer: webServerMock, effect: (fn) => { disposers.push(fn()) } })
+      } else {
+        cb({ effect: (fn) => { disposers.push(fn()) } })
+      }
+    },
+    webServer: webServerMock,
     logger: { info() {} },
     // 模拟 Cordis 卸载插件：运行所有清理回调
     __unload() {
@@ -52,6 +69,7 @@ function createMockCtx() {
     },
     __tools: registeredTools,
     __listeners: listeners,
+    __routes: routes,
   }
 }
 

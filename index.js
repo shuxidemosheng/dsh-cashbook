@@ -23,6 +23,7 @@ import os from 'node:os'
 import Schema from '@deepseek-ai/schemastery'
 import { CashbookStore } from './src/store.js'
 import { buildCashbookTools, needsApproval, buildApprovalPrompt } from './src/tools.js'
+import { OVERVIEW_API_PATH, createOverviewHandler } from './src/api.js'
 
 export const name = 'cashbook'
 
@@ -76,6 +77,21 @@ export function apply(ctx, config = {}) {
         return next()
       }
       return { kind: 'ask', ...buildApprovalPrompt(exec.name, args) }
+    })
+  }
+
+  // 只读看板 HTTP 接口（供侧边栏「肥鱼钱包」面板拉取数据）。
+  // 用 ctx.inject(['webServer'], ...) 做“可选依赖注入”：
+  // 在 Web/桌面端存在 webServer 服务时才挂载 HTTP 路由；在纯 headless 无 HTTP 服务的环境里，插件照常提供工具，不会报错。
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['webServer'], (scope) => {
+      // scope.effect 返回的清理函数会在卸载时调用，webServer.register 本身返回的就是“注销该路由”的函数
+      scope.effect(() => scope.webServer.register({
+        kind: 'exact',
+        path: OVERVIEW_API_PATH,
+        // 不传 auth：宿主默认 authPolicy 就是 'required'，未通过宿主会话准入的请求在到达 handler 前就被拒绝。
+        handler: createOverviewHandler(store),
+      }))
     })
   }
 
