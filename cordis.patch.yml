@@ -1,0 +1,7 @@
+# dsh-cashbook 组合包配置层
+# 安装进 profile 后，DSH 会把 id 为 cashbook 的插件行插入运行时。
+# config 缺省字段由 index.js 导出的 Config（Schemastery）schema 自动填充默认值。
+# 用户如需自定义数据库位置或关闭写操作审批，可在自己 profile 的 cordis.patch.yml 中覆盖本行。
+- insert:
+    - id: cashbook
+      name: dsh-cashbook

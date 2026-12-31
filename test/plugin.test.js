@@ -1,0 +1,196 @@
+/**
+ * plugin.test.js —— 工具定义层（defineTool）与插件入口（apply）集成测试
+ *
+ * 不启动完整 DSH 服务器、不消耗 API Key，而是用：
+ * 1. 真实的 defineTool（已在本机 node_modules 安装 0.4.0-rc.2）校验工具参数与输出 JSON Schema；
+ * 2. 一个轻量 mock Cordis ctx，检查 index.js 是否正确声明 inject、注册全部 7 个工具、
+ *    挂载 tools/pre-execute 审批门禁、非 CNY 配置响亮报错，以及卸载时自动关闭 SQLite。
+ */
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
+import { CashbookStore } from '../src/store.js'
+import {
+  buildCashbookTools,
+  CASHBOOK_TOOL_NAMES,
+  needsApproval,
+  buildApprovalPrompt,
+} from '../src/tools.js'
+import { apply, name, inject, Config } from '../index.js'
+
+const execCtx = { signal: new AbortController().signal }
+
+/** 构造一个模拟 Cordis ctx，捕获注册的回调与 effect 清理函数。 */
+function createMockCtx() {
+  const registeredTools = new Map()
+  const listeners = new Map()
+  const disposers = []
+  return {
+    tools: {
+      register(tool) {
+        if (registeredTools.has(tool.name)) throw new Error(`重复注册工具：${tool.name}`)
+        registeredTools.set(tool.name, tool)
+        return () => registeredTools.delete(tool.name)
+      },
+    },
+    on(event, handler) {
+      listeners.set(event, handler)
+      return () => listeners.delete(event)
+    },
+    effect(fn) {
+      // 与 Cordis 语义一致：挂载时立即执行 fn()，把返回的清理函数收集起来
+      const cleanup = fn()
+      disposers.push(cleanup)
+    },
+    logger: { info() {} },
+    // 模拟 Cordis 卸载插件：运行所有清理回调
+    __unload() {
+      for (const d of disposers) if (typeof d === 'function') d()
+    },
+    __tools: registeredTools,
+    __listeners: listeners,
+  }
+}
+
+test('插件导出契约符合 Cordis 规范', () => {
+  assert.equal(name, 'cashbook')
+  assert.deepEqual(inject, ['tools'])
+  // Schemastery v3 的 Schema.object() 返回的是“可调用 schema 函数”，传 {} 进去会校验并填默认值
+  assert.equal(typeof Config, 'function', '导出可调用的 Schemastery Config schema')
+  assert.deepEqual(Config({}), { dbPath: '', currency: 'CNY', requireApproval: true })
+})
+
+test('apply 注册全部 7 个工具、挂载审批钩子，卸载 effect 自动关闭数据库句柄', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'cashbook-apply-'))
+  const dbFile = path.join(dir, 'ledger.sqlite')
+  const ctx = createMockCtx()
+
+  apply(ctx, { dbPath: dbFile, currency: 'CNY', requireApproval: true })
+
+  assert.deepEqual(Array.from(ctx.__tools.keys()).sort(), [...CASHBOOK_TOOL_NAMES].sort())
+  assert.ok(ctx.__listeners.has('tools/pre-execute'), '挂载了 tools/pre-execute 审批钩子')
+
+  // 卸载后 store 连接被关闭：再次执行任意工具写操作会报“database is not open”之类错误
+  ctx.__unload()
+  const recordTool = ctx.__tools.get('cashbook_record')
+  return assert.rejects(
+    recordTool.execute({ kind: 'expense', amount: '1.00', account: 'x', idempotency_key: 'after-close' }, execCtx),
+    /closed|not open/i,
+  )
+})
+
+test('requireApproval=false 时不挂载审批拦截钩子；currency 非 CNY 时拒绝加载', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'cashbook-noapproval-'))
+  const ctx = createMockCtx()
+  apply(ctx, { dbPath: path.join(dir, 'a.sqlite'), currency: 'CNY', requireApproval: false })
+  assert.equal(ctx.__listeners.has('tools/pre-execute'), false)
+  ctx.__unload()
+
+  const ctx2 = createMockCtx()
+  assert.throws(
+    () => apply(ctx2, { dbPath: ':memory:', currency: 'USD', requireApproval: true }),
+    /仅支持 CNY/,
+  )
+})
+
+test('审批门禁策略矩阵：读工具放行（next），写工具返回 ask 并带人类可读文案', async () => {
+  const ctx = createMockCtx()
+  apply(ctx, { dbPath: ':memory:', currency: 'CNY', requireApproval: true })
+  try {
+    const gate = ctx.__listeners.get('tools/pre-execute')
+    const nextAllow = async () => ({ kind: 'allow' })
+
+    // 只读工具直接走 next() 放行
+    const readRes = await gate({ name: 'cashbook_summary', arguments: {} }, nextAllow)
+    assert.deepEqual(readRes, { kind: 'allow' })
+    const budgetListRes = await gate({ name: 'cashbook_budget', arguments: { action: 'list' } }, nextAllow)
+    assert.deepEqual(budgetListRes, { kind: 'allow' })
+
+    // 写工具返回 kind: 'ask'，宿主流水线收到 ask 后会去弹确认框
+    for (const [toolName, args] of [
+      ['cashbook_record', { kind: 'expense', amount: '25.50', account: '微信零钱', category: '午餐' }],
+      ['cashbook_manage_account', { action: 'create', name: '新卡', type: 'credit' }],
+      ['cashbook_budget', { action: 'set', category: '*', amount: '3000' }],
+    ]) {
+      const decision = await gate({ name: toolName, arguments: args }, nextAllow)
+      assert.equal(decision.kind, 'ask', `${toolName} 写操作必须请求审批`)
+      assert.ok(typeof decision.reason === 'string' && decision.reason.length > 0)
+      assert.ok(decision.displayReason.en && decision.displayReason['zh-CN'])
+    }
+  } finally {
+    ctx.__unload()
+  }
+})
+
+test('defineTool 真实参数校验与规范输出校验、错误抛 ToolArgsError、渲染器不抛错', async () => {
+  const store = new CashbookStore({ dbPath: ':memory:' })
+  try {
+    const tools = buildCashbookTools(store)
+    const byName = Object.fromEntries(tools.map((t) => [t.name, t]))
+
+    // 通过工具创建账户与一笔消费
+    await byName.cashbook_manage_account.execute({ action: 'create', name: '支付宝', type: 'cash', initial_balance: '200.00' }, execCtx)
+    await byName.cashbook_record.execute({ kind: 'expense', amount: '25.50', account: '支付宝', category: '午餐', merchant: '麦当劳餐厅', idempotency_key: 'p-1' }, execCtx)
+
+    // 遍历 7 个工具的默认/合法调用，逐一校验返回值满足编译后的 JSON Schema，且 render 输出非空文本
+    const sampleCalls = {
+      cashbook_accounts: {},
+      cashbook_manage_account: { action: 'update', name: '支付宝', new_name: '支付宝余额' },
+      cashbook_record: { kind: 'expense', amount: '1.01', account: '支付宝余额', idempotency_key: 'p-2' },
+      cashbook_summary: {},
+      cashbook_recent: { limit: 5 },
+      cashbook_budget: { action: 'list' },
+      cashbook_bills: { days: 30 },
+    }
+    for (const [toolName, args] of Object.entries(sampleCalls)) {
+      const tool = byName[toolName]
+      const value = await tool.execute(args, execCtx)
+      // 1) 规范值必须过 output.schema
+      validateJsonSchemaValue(tool.output.schema, value)
+      // 2) 规范值必须能无损 JSON 序列化（不含 undefined 属性等非法值）
+      assert.equal(JSON.stringify(JSON.parse(JSON.stringify(value))), JSON.stringify(value), `${toolName} 输出必须是纯 JSON`)
+      // 3) render 纯函数输出 ContentBlock[]
+      const blocks = tool.output.render(args, value)
+      assert.ok(Array.isArray(blocks) && blocks[0].type === 'text' && blocks[0].text.length > 0)
+    }
+
+    // schema 层错误：amount 传数字 25.5 而不是字符串 -> 直接由 defineTool 拒绝抛 ToolArgsError
+    await assert.rejects(
+      byName.cashbook_record.execute({ kind: 'expense', amount: 25.5, account: '支付宝余额', idempotency_key: 'bad-1' }, execCtx),
+      (err) => err.code === 'INVALID_ARGS',
+    )
+    // 业务层错误：账户不存在 -> 抛带稳定 code 的 ToolArgsError，render 不会被调用
+    await assert.rejects(
+      byName.cashbook_record.execute({ kind: 'expense', amount: '10.00', account: '幽灵账户', idempotency_key: 'bad-2' }, execCtx),
+      (err) => err.code === 'INVALID_ARGS' && /幽灵账户/.test(err.message),
+    )
+
+    // 隐私脱敏验证：默认 recent 的规范值里商户名不含完整原文；显式 mask_merchant=false 才给全名
+    const masked = await byName.cashbook_recent.execute({ limit: 10 }, execCtx)
+    assert.ok(JSON.stringify(masked).includes('麦***厅'))
+    assert.ok(!JSON.stringify(masked).includes('麦当劳餐厅'))
+    const unmasked = await byName.cashbook_recent.execute({ limit: 10, mask_merchant: false }, execCtx)
+    assert.ok(JSON.stringify(unmasked).includes('麦当劳餐厅'))
+
+    // presentCall 纯展示器：传完整合法参数时返回通用卡片；参数残缺时按官方软校验约定返回 undefined 回退
+    const card = byName.cashbook_record.presentCall({ kind: 'expense', amount: '25.50', account: '支付宝余额', idempotency_key: 'p-3' })
+    assert.equal(card?.card, 'generic')
+    assert.equal(byName.cashbook_record.presentCall({ kind: 'expense' }), undefined)
+  } finally {
+    store.close()
+  }
+})
+
+test('needsApproval 与 buildApprovalPrompt 独立单元校验', () => {
+  assert.equal(needsApproval('cashbook_record', {}), true)
+  assert.equal(needsApproval('cashbook_manage_account', {}), true)
+  assert.equal(needsApproval('cashbook_budget', { action: 'set' }), true)
+  assert.equal(needsApproval('cashbook_budget', { action: 'list' }), false)
+  assert.equal(needsApproval('cashbook_accounts', {}), false)
+
+  const p = buildApprovalPrompt('cashbook_record', { kind: 'transfer', amount: '500', from_account: '工资卡', to_account: '信用卡' })
+  assert.ok(p.reason.includes('500') && p.reason.includes('工资卡') && p.reason.includes('信用卡'))
+})

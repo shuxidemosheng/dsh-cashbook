@@ -1,0 +1,58 @@
+{
+  "name": "dsh-cashbook",
+  "version": "0.1.0",
+  "description": "肥鱼钱包（dsh-cashbook）：DeepSeek Harness 本地个人记账、预算与信用卡还款提醒插件",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./core": "./src/store.js"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "src/"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "node": "^22.13.0 || >=24.0.0",
+    "dsh": ">=0.4.0-rc.1 <0.5.0"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "dsh",
+    "cashbook",
+    "ledger",
+    "bookkeeping"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/shuxidemosheng/dsh-cashbook.git"
+  },
+  "bugs": {
+    "url": "https://github.com/shuxidemosheng/dsh-cashbook/issues"
+  },
+  "homepage": "https://github.com/shuxidemosheng/dsh-cashbook#readme",
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org",
+    "access": "public"
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.js\""
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "3.21.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": "0.4.0-rc.2"
+  },
+  "devDependencies": {
+    "@deepseek-ai/dsh-tools": "0.4.0-rc.2"
+  },
+  "license": "MIT"
+}
