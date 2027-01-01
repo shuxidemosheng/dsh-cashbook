@@ -21,6 +21,14 @@
  * 月底你还信用卡 200 元，本质是把钱从左口袋（储蓄卡）挪到右口袋（信用卡）去结清那笔账。
  * 如果把还款再记成一笔 expense，这顿饭就会被统计成“花了 400 元”！
  * 所以：只有 kind = 'expense' 计入支出与预算，kind = 'income' 计入收入，kind = 'transfer' 只改账户余额、不进收支统计。
+ *
+ * 【v0.3.0 新增的三条口径】
+ * 1. 作废不删除：记错的交易可以“作废”（voided_at 记录时间、void_reason 记录原因），而不是物理删除。
+ *    所有余额、统计、查询都自动排除已作废记录；需要时可以“恢复”。这样账本永远保留完整的审计痕迹。
+ * 2. 余额校准不是收入/支出：对账时为了让账本对上现实余额而生成的“调整交易”标记 source = 'reconcile'，
+ *    它会影响账户余额，但【不计入】收入、支出和预算统计——否则会被误认为是真实消费或收入。
+ * 3. 定期规则生成的交易标记 source = 'recurring'，它们是用户预先批准过的“长期指令”（如每月房租），
+ *    属于真实收支，正常计入统计；生成时使用固定幂等键（recurring:<规则id>:<年月>），重复执行不会重复入账。
  */
 
 import { DatabaseSync } from 'node:sqlite'
@@ -39,6 +47,30 @@ import {
 } from './money.js'
 
 export const ACCOUNT_TYPES = ['cash', 'bank', 'credit', 'other']
+export const TX_KINDS = ['expense', 'income', 'transfer']
+export const TX_SOURCES = ['manual', 'reconcile', 'recurring']
+
+/** 内置分类（第一版常用集合）。aliases 用于把口语化说法归并到标准分类，避免报表碎片化。 */
+export const BUILTIN_CATEGORIES = [
+  { name: '餐饮', kind: 'expense', aliases: ['吃', '吃饭', '早饭', '午饭', '晚饭', '夜宵', '外卖', '食物', '饮品', '奶茶', '咖啡'] },
+  { name: '交通', kind: 'expense', aliases: ['打车', '地铁', '公交', '出租车', '网约车', '高铁', '火车票', '机票', '油费', '停车'] },
+  { name: '购物', kind: 'expense', aliases: ['日用品', '衣服', '鞋', '网购', '淘宝', '京东', '拼多多', '超市'] },
+  { name: '居住', kind: 'expense', aliases: ['房租', '水电', '水电费', '物业', '燃气', '电费', '水费', '房贷'] },
+  { name: '通讯', kind: 'expense', aliases: ['话费', '手机费', '流量', '宽带', '网费'] },
+  { name: '娱乐', kind: 'expense', aliases: ['游戏', '电影', '会员', '视频会员', '旅游', '演出', 'KTV'] },
+  { name: '医疗', kind: 'expense', aliases: ['药', '药费', '看病', '医院', '挂号', '体检'] },
+  { name: '教育', kind: 'expense', aliases: ['学费', '书', '书本', '课程', '培训', '考试', '考研', '资料'] },
+  { name: '人情', kind: 'expense', aliases: ['红包', '礼物', '请客', '份子钱', '送礼'] },
+  { name: '宠物', kind: 'expense', aliases: ['猫粮', '狗粮', '猫砂', '宠物用品'] },
+  { name: '旅行', kind: 'expense', aliases: ['旅游', '住宿', '酒店', '门票', '出行'] },
+  { name: '其他', kind: 'expense', aliases: [] },
+  { name: '工资', kind: 'income', aliases: ['薪水', '月薪', '薪资', '兼职收入'] },
+  { name: '奖金', kind: 'income', aliases: ['年终奖', '绩效', '补贴', '津贴'] },
+  { name: '报销', kind: 'income', aliases: ['差旅报销', '退款报销'] },
+  { name: '理财收益', kind: 'income', aliases: ['利息', '基金收益', '股票分红', '分红'] },
+  { name: '红包', kind: 'income', aliases: ['压岁钱', '红包收入'] },
+  { name: '其他收入', kind: 'income', aliases: [] },
+]
 
 /** 建表 DDL。STRICT 表强制列类型检查（防止字符串被塞进 INTEGER 列）。 */
 const DDL = `
@@ -66,11 +98,18 @@ CREATE TABLE IF NOT EXISTS transactions (
   merchant TEXT,
   note TEXT,
   occurred_on TEXT NOT NULL,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  voided_at TEXT,
+  void_reason TEXT,
+  updated_at TEXT,
+  source TEXT NOT NULL DEFAULT 'manual'
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_tx_occurred_kind ON transactions(occurred_on, kind);
 CREATE INDEX IF NOT EXISTS idx_tx_account ON transactions(account_id);
+-- 注意：idx_tx_voided 索引依赖 v0.3.0 新增的 voided_at 列，不能写在这里！
+-- 旧账本打开时上面的 CREATE TABLE IF NOT EXISTS 不会改动已存在的表，此时 voided_at 列还不存在，
+-- 在这里建索引会直接报 “no such column: voided_at”。它由 #migrate() 在补列之后创建。
 
 CREATE TABLE IF NOT EXISTS budgets (
   category TEXT NOT NULL,
@@ -78,6 +117,33 @@ CREATE TABLE IF NOT EXISTS budgets (
   amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
   updated_at TEXT NOT NULL,
   PRIMARY KEY (category, period)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS categories (
+  name TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('expense', 'income')),
+  aliases TEXT NOT NULL DEFAULT '[]',
+  is_builtin INTEGER NOT NULL DEFAULT 0 CHECK (is_builtin IN (0, 1)),
+  sort_order INTEGER NOT NULL DEFAULT 0
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS recurring_rules (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('expense', 'income', 'transfer')),
+  amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+  account_id TEXT REFERENCES accounts(id),
+  from_account_id TEXT REFERENCES accounts(id),
+  to_account_id TEXT REFERENCES accounts(id),
+  category TEXT NOT NULL DEFAULT '',
+  merchant TEXT,
+  note TEXT,
+  day_of_month INTEGER NOT NULL CHECK (day_of_month BETWEEN 1 AND 28),
+  start_month TEXT NOT NULL,
+  active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+  last_generated_month TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
 ) STRICT;
 `
 
@@ -102,6 +168,24 @@ function optionalInt(value, label, min, max) {
   return value
 }
 
+/** 把 'YYYY-MM' 月份字符串加 n 个月，返回同样格式（n 可为负）。 */
+function addMonths(month, n) {
+  const y = Number(month.slice(0, 4))
+  const m = Number(month.slice(5, 7)) - 1 + n
+  const d = new Date(Date.UTC(y, m, 1))
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`
+}
+
+/** 比较 'YYYY-MM' 字符串：a<b 返回负数，相等 0，a>b 正数（定宽格式可直接字典序比较）。 */
+function cmpMonth(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+/** 把 LIKE 关键词里的 % 和 _ 转义成字面量（配合 ESCAPE '\\'）。 */
+function escapeLike(text) {
+  return text.replace(/[\\%_]/g, (ch) => `\\${ch}`)
+}
+
 /**
  * 合并流水发生额与账户余额的统一 SQL 片段。
  *
@@ -111,17 +195,18 @@ function optionalInt(value, label, min, max) {
  *   expense  -> account_id      减 amount_cents（钱从该账户流出）
  *   transfer -> to_account_id   加 amount_cents（转入方收钱）
  *   transfer -> from_account_id 减 amount_cents（转出方付钱）
- * 全程是整数加法，不存在浮点误差。
+ * 已作废（voided_at 非空）的交易不参与余额计算。全程是整数加法，不存在浮点误差。
  */
+const ACTIVE = 'voided_at IS NULL'
 const BALANCE_QUERY = `
 WITH deltas AS (
-  SELECT account_id AS id, amount_cents AS d FROM transactions WHERE kind = 'income'
+  SELECT account_id AS id, amount_cents AS d FROM transactions WHERE kind = 'income' AND ${ACTIVE}
   UNION ALL
-  SELECT account_id AS id, -amount_cents AS d FROM transactions WHERE kind = 'expense'
+  SELECT account_id AS id, -amount_cents AS d FROM transactions WHERE kind = 'expense' AND ${ACTIVE}
   UNION ALL
-  SELECT to_account_id AS id, amount_cents AS d FROM transactions WHERE kind = 'transfer' AND to_account_id IS NOT NULL
+  SELECT to_account_id AS id, amount_cents AS d FROM transactions WHERE kind = 'transfer' AND to_account_id IS NOT NULL AND ${ACTIVE}
   UNION ALL
-  SELECT from_account_id AS id, -amount_cents AS d FROM transactions WHERE kind = 'transfer' AND from_account_id IS NOT NULL
+  SELECT from_account_id AS id, -amount_cents AS d FROM transactions WHERE kind = 'transfer' AND from_account_id IS NOT NULL AND ${ACTIVE}
 )
 SELECT
   a.*,
@@ -149,6 +234,30 @@ export class CashbookStore {
     // busy_timeout = 3000：遇到短暂写锁时最多等 3 秒再报“database is locked”，而不是立刻失败。
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 3000;')
     this.db.exec(DDL)
+    this.#migrate()
+  }
+
+  /**
+   * 幂等迁移：让 v0.1/v0.2 创建的旧账本无损升级到新结构。
+   * SQLite 的 ALTER TABLE ... ADD COLUMN 不能重复执行（会报错），所以先用 PRAGMA table_info 查现有列，缺哪列补哪列。
+   * 新建的数据库已经在 DDL 里带了这些列，这里会直接跳过——因此这段代码对新库旧库都安全。
+   */
+  #migrate() {
+    const cols = new Set(this.db.prepare('PRAGMA table_info(transactions)').all().map((c) => c.name))
+    const addCol = (name, decl) => {
+      if (!cols.has(name)) this.db.exec(`ALTER TABLE transactions ADD COLUMN ${name} ${decl}`)
+    }
+    addCol('voided_at', 'TEXT')
+    addCol('void_reason', 'TEXT')
+    addCol('updated_at', 'TEXT')
+    addCol("source", "TEXT NOT NULL DEFAULT 'manual'")
+    // 依赖 voided_at 列的索引必须在补列之后创建（新库旧库此时都已有该列）。
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_tx_voided ON transactions(voided_at)')
+    // 内置分类只补缺失项（INSERT OR IGNORE），用户自定义的分类与别名不会被覆盖。
+    const ins = this.db.prepare(
+      'INSERT OR IGNORE INTO categories (name, kind, aliases, is_builtin, sort_order) VALUES (?, ?, ?, 1, ?)',
+    )
+    BUILTIN_CATEGORIES.forEach((c, i) => ins.run(c.name, c.kind, JSON.stringify(c.aliases || []), i))
   }
 
   /** 关闭数据库连接。设计成幂等：重复调用 close() 不会抛错（方便 Cordis 插件卸载时安全清理）。 */
@@ -242,6 +351,8 @@ export class CashbookStore {
     return row ? this.#formatAccount(row) : null
   }
 
+  // ---------- 账户 ----------
+
   /**
    * 创建一个新账户。
    * @param {{
@@ -321,6 +432,61 @@ export class CashbookStore {
     })
   }
 
+  // ---------- 分类 ----------
+
+  /**
+   * 把用户/模型给出的分类名归并到标准分类：先精确匹配分类名，再匹配别名，都不中则原样保留。
+   * 这样“吃饭”“午饭”“外卖”都会归到“餐饮”，月度报表不会碎成一堆近义分类。
+   */
+  normalizeCategory(kind, input) {
+    const text = requireText(input, '分类', 30)
+    const rows = this.db.prepare('SELECT name, kind, aliases FROM categories').all()
+    const lower = text.toLowerCase()
+    for (const r of rows) {
+      if (r.name === text) return r.name
+    }
+    for (const r of rows) {
+      if (r.kind !== kind) continue
+      const aliases = JSON.parse(r.aliases || '[]')
+      if (aliases.some((a) => String(a).toLowerCase() === lower)) return r.name
+    }
+    return text
+  }
+
+  /** 列出全部分类（含别名）。 */
+  listCategories() {
+    return this.db.prepare('SELECT name, kind, aliases, is_builtin FROM categories ORDER BY kind, sort_order, name').all()
+      .map((r) => ({ name: r.name, kind: r.kind, aliases: JSON.parse(r.aliases || '[]'), builtin: r.is_builtin === 1 }))
+  }
+
+  /** 新增自定义分类（或给已有分类追加别名）。 */
+  addCategory({ name, kind, aliases = [] }) {
+    const cat = requireText(name, '分类名', 30)
+    if (!['expense', 'income'].includes(kind)) {
+      throw new CashbookError('INVALID_PARAM', '分类类型 kind 必须是 expense（支出）或 income（收入）')
+    }
+    const list = (Array.isArray(aliases) ? aliases : [aliases]).map((a) => requireText(a, '别名', 30)).slice(0, 20)
+    this.db.prepare(`
+      INSERT INTO categories (name, kind, aliases, is_builtin, sort_order) VALUES (?, ?, ?, 0, 999)
+      ON CONFLICT(name) DO UPDATE SET aliases = excluded.aliases
+    `).run(cat, kind, JSON.stringify(list))
+    return { name: cat, kind, aliases: list }
+  }
+
+  /** 给已有分类追加一个别名（已存在则不重复）。 */
+  addCategoryAlias({ name, alias }) {
+    const cat = requireText(name, '分类名', 30)
+    const al = requireText(alias, '别名', 30)
+    const row = this.db.prepare('SELECT * FROM categories WHERE name = ?').get(cat)
+    if (!row) throw new CashbookError('CATEGORY_NOT_FOUND', `分类"${cat}"不存在，请先创建或改用现有分类`)
+    const aliases = JSON.parse(row.aliases || '[]')
+    if (!aliases.some((a) => String(a).toLowerCase() === al.toLowerCase())) aliases.push(al)
+    this.db.prepare('UPDATE categories SET aliases = ? WHERE name = ?').run(JSON.stringify(aliases), cat)
+    return { name: cat, aliases }
+  }
+
+  // ---------- 交易 ----------
+
   /**
    * 记一笔账（支出 / 收入 / 转账），内置幂等防重复。
    *
@@ -329,12 +495,13 @@ export class CashbookStore {
    *   amountCents: number,
    *   idempotencyKey: string,
    *   account?: string, fromAccount?: string, toAccount?: string,
-   *   category?: string, merchant?: string, note?: string, occurredOn?: string
+   *   category?: string, merchant?: string, note?: string, occurredOn?: string,
+   *   source?: 'manual'|'reconcile'|'recurring'
    * }} input
    */
   recordTransaction(input) {
     const { kind } = input
-    if (!['expense', 'income', 'transfer'].includes(kind)) {
+    if (!TX_KINDS.includes(kind)) {
       throw new CashbookError('INVALID_KIND', `交易类型 kind 必须是 expense / income / transfer，收到 "${String(kind)}"`)
     }
     const { amountCents } = input
@@ -345,13 +512,17 @@ export class CashbookStore {
     const occurredOn = input.occurredOn !== undefined ? (parseIsoDate(input.occurredOn), input.occurredOn) : localTodayIso()
     const merchant = input.merchant !== undefined ? requireText(input.merchant, '商户名', 80) : null
     const note = input.note !== undefined ? requireText(input.note, '备注', 200) : null
+    const source = input.source ?? 'manual'
+    if (!TX_SOURCES.includes(source)) {
+      throw new CashbookError('INVALID_PARAM', `交易来源 source 必须是 ${TX_SOURCES.join(' / ')}，收到 "${String(source)}"`)
+    }
 
     let category
     if (kind === 'transfer') {
       if (input.account !== undefined) {
         throw new CashbookError('INVALID_PARAM', 'kind 为 transfer 时请使用 fromAccount 和 toAccount 指定转出/转入账户，不要再传 account')
       }
-      category = input.category !== undefined ? requireText(input.category, '分类', 30) : '转账'
+      category = input.category !== undefined ? this.normalizeCategory('expense', input.category) : '转账'
     } else {
       if (input.fromAccount !== undefined || input.toAccount !== undefined) {
         throw new CashbookError('INVALID_PARAM', `kind 为 ${kind} 时只需传 account（资金所属账户），不需要 fromAccount / toAccount`)
@@ -360,7 +531,8 @@ export class CashbookStore {
         throw new CashbookError('INVALID_PARAM', `kind 为 ${kind} 时必须提供 account（账户名）`)
       }
       const defaultCategory = kind === 'expense' ? '未分类' : '其他收入'
-      category = input.category !== undefined ? requireText(input.category, '分类', 30) : defaultCategory
+      // 用户给了分类就做别名归并；没给就使用默认值（“未分类”不参与归并）。
+      category = input.category !== undefined ? this.normalizeCategory(kind, input.category) : defaultCategory
     }
 
     return this.#tx(() => {
@@ -397,17 +569,137 @@ export class CashbookStore {
       const id = randomUUID()
       this.db.prepare(`
         INSERT INTO transactions
-          (id, idempotency_key, kind, amount_cents, account_id, from_account_id, to_account_id, category, merchant, note, occurred_on, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          (id, idempotency_key, kind, amount_cents, account_id, from_account_id, to_account_id, category, merchant, note, occurred_on, created_at, source)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         id, idempotencyKey, kind, amountCents, accountId, fromAccountId, toAccountId,
-        category, merchant, note, occurredOn, new Date().toISOString(),
+        category, merchant, note, occurredOn, new Date().toISOString(), source,
       )
       const inserted = this.db.prepare('SELECT * FROM transactions WHERE id = ?').get(id)
       return {
         transaction: this.#mapTx(inserted),
         duplicated: false,
         idempotencyMismatch: false,
+        balancesAfter: this.#involvedBalances(inserted),
+      }
+    })
+  }
+
+  /** 按 id 或幂等键查找交易（内部使用）。 */
+  #findTx(idOrKey) {
+    const text = requireText(idOrKey, '交易 id', 128)
+    return this.db.prepare('SELECT * FROM transactions WHERE id = ? OR idempotency_key = ? ORDER BY (id = ?) DESC LIMIT 1')
+      .get(text, text, text)
+  }
+
+  /**
+   * 修改一笔未作废交易（不允许改类型 kind；改账户时按类型校验字段）。
+   * @param {{ id: string, patch: object }} input
+   */
+  updateTransaction({ id, patch = {} }) {
+    return this.#tx(() => {
+      const row = this.#findTx(id)
+      if (!row) throw new CashbookError('TX_NOT_FOUND', `找不到要修改的交易"${String(id)}"`)
+      if (row.voided_at) throw new CashbookError('TX_VOIDED', '该交易已被作废，不能编辑；如需修改请先恢复（action="restore"）')
+
+      const amountCents = patch.amountCents !== undefined ? patch.amountCents : row.amount_cents
+      if (!Number.isInteger(amountCents) || amountCents <= 0 || amountCents > MAX_AMOUNT_CENTS) {
+        throw new CashbookError('INVALID_AMOUNT', `金额必须为正整数分，收到 ${String(amountCents)}`)
+      }
+      const occurredOn = patch.occurredOn !== undefined ? (parseIsoDate(patch.occurredOn), patch.occurredOn) : row.occurred_on
+      const merchant = patch.merchant !== undefined ? requireText(patch.merchant, '商户名', 80) : row.merchant
+      const note = patch.note !== undefined ? requireText(patch.note, '备注', 200) : row.note
+      const category = patch.category !== undefined
+        ? this.normalizeCategory(row.kind === 'income' ? 'income' : 'expense', patch.category)
+        : row.category
+
+      let accountId = row.account_id
+      let fromAccountId = row.from_account_id
+      let toAccountId = row.to_account_id
+      if (row.kind === 'transfer') {
+        if (patch.account !== undefined) {
+          throw new CashbookError('INVALID_PARAM', '转账交易请使用 fromAccount / toAccount 修改账户，不要传 account')
+        }
+        fromAccountId = patch.fromAccount !== undefined ? this.#resolveActiveAccount(patch.fromAccount, '转出').id : fromAccountId
+        toAccountId = patch.toAccount !== undefined ? this.#resolveActiveAccount(patch.toAccount, '转入').id : toAccountId
+        if (fromAccountId === toAccountId) throw new CashbookError('INVALID_PARAM', '转出账户和转入账户不能是同一个')
+      } else {
+        if (patch.fromAccount !== undefined || patch.toAccount !== undefined) {
+          throw new CashbookError('INVALID_PARAM', '非转账交易请使用 account 修改账户')
+        }
+        accountId = patch.account !== undefined ? this.#resolveActiveAccount(patch.account, '记账').id : accountId
+      }
+
+      this.db.prepare(`
+        UPDATE transactions SET amount_cents = ?, category = ?, merchant = ?, note = ?, occurred_on = ?,
+          account_id = ?, from_account_id = ?, to_account_id = ?, updated_at = ?
+        WHERE id = ?
+      `).run(amountCents, category, merchant, note, occurredOn, accountId, fromAccountId, toAccountId, new Date().toISOString(), row.id)
+      const updated = this.db.prepare('SELECT * FROM transactions WHERE id = ?').get(row.id)
+      return { transaction: this.#mapTx(updated), balancesAfter: this.#involvedBalances(updated) }
+    })
+  }
+
+  /**
+   * 作废（voided = true）或恢复（voided = false）一笔交易。作废必须填写原因，便于日后审计。
+   */
+  setTransactionVoid({ id, voided, reason }) {
+    return this.#tx(() => {
+      const row = this.#findTx(id)
+      if (!row) throw new CashbookError('TX_NOT_FOUND', `找不到交易"${String(id)}"`)
+      if (voided) {
+        if (row.voided_at) throw new CashbookError('TX_VOIDED', '该交易已经处于作废状态')
+        const why = requireText(reason, '作废原因', 200)
+        this.db.prepare('UPDATE transactions SET voided_at = ?, void_reason = ?, updated_at = ? WHERE id = ?')
+          .run(new Date().toISOString(), why, new Date().toISOString(), row.id)
+      } else {
+        if (!row.voided_at) throw new CashbookError('TX_NOT_VOIDED', '该交易未被作废，无需恢复')
+        this.db.prepare('UPDATE transactions SET voided_at = NULL, void_reason = NULL, updated_at = ? WHERE id = ?')
+          .run(new Date().toISOString(), row.id)
+      }
+      const updated = this.db.prepare('SELECT * FROM transactions WHERE id = ?').get(row.id)
+      return { transaction: this.#mapTx(updated), balancesAfter: this.#involvedBalances(updated) }
+    })
+  }
+
+  /** 按 id 读取单笔交易（供工具层核对）。 */
+  getTransaction(id) {
+    const row = this.#findTx(id)
+    return row ? this.#mapTx(row) : null
+  }
+
+  /**
+   * 余额校准（对账）：用户给出账户的“实际净资产”，系统生成一笔差额调整交易，让账本余额与现实现实一致。
+   * 调整交易 source = 'reconcile'、category = '余额调整'，不计入收支统计，只影响余额。
+   * @param {{ account: string, actualBalanceCents: number, idempotencyKey: string }} input
+   */
+  reconcileAccount({ account, actualBalanceCents, idempotencyKey }) {
+    if (!Number.isInteger(actualBalanceCents) || Math.abs(actualBalanceCents) > MAX_AMOUNT_CENTS) {
+      throw new CashbookError('INVALID_AMOUNT', `实际余额必须是整数分，收到 ${String(actualBalanceCents)}`)
+    }
+    const key = requireText(idempotencyKey, '幂等键 idempotencyKey', 128)
+    return this.#tx(() => {
+      const acc = this.#resolveActiveAccount(account, '对账')
+      const current = this.#balanceOf(acc.id).balance_cents
+      const delta = actualBalanceCents - current
+      if (delta === 0) {
+        return { changed: false, account: this.#formatAccount({ ...acc, balance_cents: current }), delta_cents: 0 }
+      }
+      const id = randomUUID()
+      this.db.prepare(`
+        INSERT INTO transactions
+          (id, idempotency_key, kind, amount_cents, account_id, category, note, occurred_on, created_at, source)
+        VALUES (?, ?, ?, ?, ?, '余额调整', ?, ?, ?, 'reconcile')
+      `).run(
+        id, key, delta > 0 ? 'income' : 'expense', Math.abs(delta), acc.id,
+        `对账校准：账面 ¥${formatCents(current)} → 实际 ¥${formatCents(actualBalanceCents)}（差额 ${delta > 0 ? '+' : '-'}¥${formatCents(Math.abs(delta))}）`,
+        localTodayIso(), new Date().toISOString(),
+      )
+      const inserted = this.db.prepare('SELECT * FROM transactions WHERE id = ?').get(id)
+      return {
+        changed: true,
+        delta_cents: delta,
+        transaction: this.#mapTx(inserted),
         balancesAfter: this.#involvedBalances(inserted),
       }
     })
@@ -426,6 +718,8 @@ export class CashbookStore {
       occurred_on: row.occurred_on,
       merchant: row.merchant ?? '',
       note: row.note ?? '',
+      source: row.source ?? 'manual',
+      voided: Boolean(row.voided_at),
     }
     if (row.kind === 'transfer') {
       out.from_account = nameOf(row.from_account_id)
@@ -442,8 +736,11 @@ export class CashbookStore {
     return ids.map((id) => this.#balanceOf(id)).filter(Boolean)
   }
 
+  // ---------- 统计与查询 ----------
+
   /**
    * 按月聚合查询收支与预算执行（只返回聚合数字，不返回商户明细，省 Token 且保护隐私）。
+   * 余额调整（source = 'reconcile'）不计入收入/支出/预算，单独以 adjustment_cents 给出净影响。
    * @param {{ month: string }} options month 格式 YYYY-MM
    */
   summary({ month }) {
@@ -455,6 +752,7 @@ export class CashbookStore {
     const start = `${month}-01`
     // 半开区间 [start, nextMonthStart)：包含本月 1 号，不包含下月 1 号。相比 BETWEEN 不会漏掉或重复跨月边界。
     const nextStart = m === 12 ? `${y + 1}-01-01` : `${y}-${String(m + 1).padStart(2, '0')}-01`
+    const statFilter = `occurred_on >= ? AND occurred_on < ? AND ${ACTIVE} AND source != 'reconcile'`
 
     const totals = this.db.prepare(`
       SELECT
@@ -463,17 +761,23 @@ export class CashbookStore {
         SUM(CASE WHEN kind = 'expense' THEN 1 ELSE 0 END) AS expense_count,
         SUM(CASE WHEN kind = 'income' THEN 1 ELSE 0 END) AS income_count
       FROM transactions
-      WHERE occurred_on >= ? AND occurred_on < ?
+      WHERE ${statFilter}
+    `).get(start, nextStart)
+    const adjustment = this.db.prepare(`
+      SELECT COALESCE(SUM(CASE WHEN kind = 'income' THEN amount_cents ELSE -amount_cents END), 0) AS adj
+      FROM transactions
+      WHERE occurred_on >= ? AND occurred_on < ? AND ${ACTIVE} AND source = 'reconcile'
     `).get(start, nextStart)
 
     const incomeCents = totals.income_cents ?? 0
     const expenseCents = totals.expense_cents ?? 0
+    const adjustmentCents = adjustment.adj ?? 0
 
     // 支出分类排行：最多保留前 20 类，超出的合并为一行，防止模型乱建 100 个分类撑爆上下文。
     const rawCats = this.db.prepare(`
       SELECT category, SUM(amount_cents) AS total_cents, COUNT(*) AS cnt
       FROM transactions
-      WHERE occurred_on >= ? AND occurred_on < ? AND kind = 'expense'
+      WHERE ${statFilter} AND kind = 'expense'
       GROUP BY category
       ORDER BY total_cents DESC, category ASC
     `).all(start, nextStart)
@@ -523,6 +827,8 @@ export class CashbookStore {
       expense_yuan: formatCents(expenseCents),
       net_cents: incomeCents - expenseCents,
       net_yuan: formatCents(incomeCents - expenseCents),
+      adjustment_cents: adjustmentCents,
+      adjustment_yuan: formatCents(adjustmentCents),
       expense_count: totals.expense_count ?? 0,
       income_count: totals.income_count ?? 0,
       categories,
@@ -530,19 +836,82 @@ export class CashbookStore {
     }
   }
 
-  /** 查询最近 N 笔流水明细（硬上限 50 条，防止一次性拉爆上下文）。 */
+  /** 查询最近 N 笔有效流水明细（硬上限 50 条，防止一次性拉爆上下文）。 */
   recent({ limit = 10 } = {}) {
     if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
       throw new CashbookError('INVALID_LIMIT', `limit 必须是 1~50 之间的整数，收到 ${String(limit)}`)
     }
     // 同一天有多笔时用自增 rowid 倒序作次序保证，先记的最新显示，结果稳定可重现。
-    const rows = this.db.prepare('SELECT * FROM transactions ORDER BY occurred_on DESC, rowid DESC LIMIT ?').all(limit)
+    const rows = this.db.prepare(`SELECT * FROM transactions WHERE ${ACTIVE} ORDER BY occurred_on DESC, rowid DESC LIMIT ?`).all(limit)
     return { count: rows.length, items: rows.map((r) => this.#mapTx(r)) }
+  }
+
+  /**
+   * 条件查询流水（只含有效交易）：日期范围、类型、分类、账户、关键词（商户/备注）。
+   * @param {{ dateFrom?: string, dateTo?: string, kind?: string, category?: string, account?: string, keyword?: string, limit?: number }} input
+   */
+  query(input = {}) {
+    const limit = input.limit ?? 20
+    if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+      throw new CashbookError('INVALID_LIMIT', `limit 必须是 1~50 之间的整数，收到 ${String(limit)}`)
+    }
+    const where = [ACTIVE]
+    const params = []
+    if (input.dateFrom !== undefined) { parseIsoDate(input.dateFrom); where.push('occurred_on >= ?'); params.push(input.dateFrom) }
+    if (input.dateTo !== undefined) { parseIsoDate(input.dateTo); where.push('occurred_on <= ?'); params.push(input.dateTo) }
+    if (input.kind !== undefined) {
+      if (!TX_KINDS.includes(input.kind)) throw new CashbookError('INVALID_KIND', `kind 必须是 ${TX_KINDS.join(' / ')}`)
+      where.push('kind = ?'); params.push(input.kind)
+    }
+    if (input.category !== undefined) {
+      const kindForNorm = input.kind === 'income' ? 'income' : 'expense'
+      where.push('category = ?'); params.push(this.normalizeCategory(kindForNorm, input.category))
+    }
+    if (input.account !== undefined) {
+      const name = requireText(input.account, '账户', 40)
+      where.push('(account_id IN (SELECT id FROM accounts WHERE name = ?) OR from_account_id IN (SELECT id FROM accounts WHERE name = ?) OR to_account_id IN (SELECT id FROM accounts WHERE name = ?))')
+      params.push(name, name, name)
+    }
+    if (input.keyword !== undefined) {
+      const kw = requireText(input.keyword, '关键词', 60)
+      where.push("(merchant LIKE ? ESCAPE '\\' OR note LIKE ? ESCAPE '\\')")
+      const pat = `%${escapeLike(kw)}%`
+      params.push(pat, pat)
+    }
+    const whereSql = where.join(' AND ')
+    const rows = this.db.prepare(`SELECT * FROM transactions WHERE ${whereSql} ORDER BY occurred_on DESC, rowid DESC LIMIT ?`)
+      .all(...params, limit)
+    const totals = this.db.prepare(`
+      SELECT
+        COALESCE(SUM(CASE WHEN kind = 'expense' AND source != 'reconcile' THEN amount_cents ELSE 0 END), 0) AS expense_cents,
+        COALESCE(SUM(CASE WHEN kind = 'income' AND source != 'reconcile' THEN amount_cents ELSE 0 END), 0) AS income_cents
+      FROM transactions WHERE ${whereSql}
+    `).get(...params)
+    return {
+      count: rows.length,
+      items: rows.map((r) => this.#mapTx(r)),
+      totals: {
+        expense_cents: totals.expense_cents ?? 0,
+        expense_yuan: formatCents(totals.expense_cents ?? 0),
+        income_cents: totals.income_cents ?? 0,
+        income_yuan: formatCents(totals.income_cents ?? 0),
+      },
+    }
+  }
+
+  /** 导出用：按日期升序返回全部有效交易的纯数据行（写文件由工具层完成）。 */
+  exportRows({ dateFrom, dateTo } = {}) {
+    const where = [ACTIVE]
+    const params = []
+    if (dateFrom !== undefined) { parseIsoDate(dateFrom); where.push('occurred_on >= ?'); params.push(dateFrom) }
+    if (dateTo !== undefined) { parseIsoDate(dateTo); where.push('occurred_on <= ?'); params.push(dateTo) }
+    const rows = this.db.prepare(`SELECT * FROM transactions WHERE ${where.join(' AND ')} ORDER BY occurred_on ASC, rowid ASC`).all(...params)
+    return rows.map((r) => this.#mapTx(r))
   }
 
   /** 设置（新增或覆盖）某分类的月度支出预算。 */
   setBudget({ category, amountCents }) {
-    const cat = requireText(category, '预算分类', 30)
+    const cat = this.normalizeCategory('expense', category)
     if (cat === '转账') {
       throw new CashbookError('INVALID_BUDGET_CATEGORY', '转账（含信用卡还款）不计入支出，因此不能对"转账"设置支出预算')
     }
@@ -562,6 +931,169 @@ export class CashbookStore {
     return this.db.prepare('SELECT category, amount_cents FROM budgets ORDER BY category').all()
       .map((b) => ({ category: b.category, amount_cents: b.amount_cents, amount_yuan: formatCents(b.amount_cents) }))
   }
+
+  // ---------- 定期规则 ----------
+
+  #mapRule(row) {
+    const nameStmt = this.db.prepare('SELECT name FROM accounts WHERE id = ?')
+    const nameOf = (id) => (id ? (nameStmt.get(id)?.name ?? id) : '')
+    return {
+      id: row.id,
+      title: row.title,
+      kind: row.kind,
+      amount_cents: row.amount_cents,
+      amount_yuan: formatCents(row.amount_cents),
+      account: row.kind === 'transfer' ? '' : nameOf(row.account_id),
+      from_account: row.kind === 'transfer' ? nameOf(row.from_account_id) : '',
+      to_account: row.kind === 'transfer' ? nameOf(row.to_account_id) : '',
+      category: row.category,
+      merchant: row.merchant ?? '',
+      note: row.note ?? '',
+      day_of_month: row.day_of_month,
+      start_month: row.start_month,
+      active: row.active === 1,
+      last_generated_month: row.last_generated_month ?? '',
+    }
+  }
+
+  /** 列出定期规则（默认只看启用中的）。 */
+  listRecurringRules({ includeInactive = false } = {}) {
+    const sql = includeInactive
+      ? 'SELECT * FROM recurring_rules ORDER BY active DESC, day_of_month, title'
+      : 'SELECT * FROM recurring_rules WHERE active = 1 ORDER BY day_of_month, title'
+    return this.db.prepare(sql).all().map((r) => this.#mapRule(r))
+  }
+
+  /**
+   * 新增定期规则（如每月 1 号房租 2500 元、每月 10 号工资到账）。
+   * day_of_month 限制在 1~28：保证每个月都有这一天，不会出现“2 月没有 30 号”的歧义。
+   */
+  addRecurringRule(input) {
+    const title = requireText(input.title, '规则名称', 40)
+    const kind = input.kind
+    if (!TX_KINDS.includes(kind)) throw new CashbookError('INVALID_KIND', `kind 必须是 ${TX_KINDS.join(' / ')}`)
+    if (!Number.isInteger(input.amountCents) || input.amountCents <= 0 || input.amountCents > MAX_AMOUNT_CENTS) {
+      throw new CashbookError('INVALID_AMOUNT', `金额必须为正整数分，收到 ${String(input.amountCents)}`)
+    }
+    const day = optionalInt(input.dayOfMonth, '每月记账日', 1, 28)
+    if (day === null) throw new CashbookError('INVALID_PARAM', '必须提供 dayOfMonth（1~28）')
+    const startMonth = input.startMonth ?? localTodayIso().slice(0, 7)
+    if (!isValidMonth(startMonth)) throw new CashbookError('INVALID_MONTH', `startMonth 格式必须是 YYYY-MM，收到 "${String(startMonth)}"`)
+    return this.#tx(() => {
+      let accountId = null
+      let fromAccountId = null
+      let toAccountId = null
+      if (kind === 'transfer') {
+        fromAccountId = this.#resolveActiveAccount(input.fromAccount, '转出').id
+        toAccountId = this.#resolveActiveAccount(input.toAccount, '转入').id
+        if (fromAccountId === toAccountId) throw new CashbookError('INVALID_PARAM', '转出账户和转入账户不能是同一个')
+      } else {
+        accountId = this.#resolveActiveAccount(input.account, '记账').id
+      }
+      const category = input.category !== undefined
+        ? this.normalizeCategory(kind === 'income' ? 'income' : 'expense', input.category)
+        : (kind === 'transfer' ? '转账' : kind === 'expense' ? '未分类' : '其他收入')
+      const id = randomUUID()
+      const now = new Date().toISOString()
+      this.db.prepare(`
+        INSERT INTO recurring_rules
+          (id, title, kind, amount_cents, account_id, from_account_id, to_account_id, category, merchant, note, day_of_month, start_month, active, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+      `).run(
+        id, title, kind, input.amountCents, accountId, fromAccountId, toAccountId, category,
+        input.merchant !== undefined ? requireText(input.merchant, '商户名', 80) : null,
+        input.note !== undefined ? requireText(input.note, '备注', 200) : null,
+        day, startMonth, now, now,
+      )
+      return this.#mapRule(this.db.prepare('SELECT * FROM recurring_rules WHERE id = ?').get(id))
+    })
+  }
+
+  /** 修改定期规则（可改金额、日期、标题、启用状态等；修改不会影响已生成的历史交易）。 */
+  updateRecurringRule({ id, patch = {} }) {
+    return this.#tx(() => {
+      const row = this.db.prepare('SELECT * FROM recurring_rules WHERE id = ?').get(requireText(id, '规则 id', 64))
+      if (!row) throw new CashbookError('RULE_NOT_FOUND', `找不到定期规则"${String(id)}"`)
+      const next = {
+        title: patch.title !== undefined ? requireText(patch.title, '规则名称', 40) : row.title,
+        amount_cents: patch.amountCents !== undefined ? patch.amountCents : row.amount_cents,
+        day_of_month: patch.dayOfMonth !== undefined ? optionalInt(patch.dayOfMonth, '每月记账日', 1, 28) : row.day_of_month,
+        active: patch.active !== undefined ? (patch.active ? 1 : 0) : row.active,
+        category: patch.category !== undefined
+          ? this.normalizeCategory(row.kind === 'income' ? 'income' : 'expense', patch.category)
+          : row.category,
+        merchant: patch.merchant !== undefined ? requireText(patch.merchant, '商户名', 80) : row.merchant,
+        note: patch.note !== undefined ? requireText(patch.note, '备注', 200) : row.note,
+      }
+      if (!Number.isInteger(next.amount_cents) || next.amount_cents <= 0 || next.amount_cents > MAX_AMOUNT_CENTS) {
+        throw new CashbookError('INVALID_AMOUNT', `金额必须为正整数分，收到 ${String(next.amount_cents)}`)
+      }
+      this.db.prepare(`
+        UPDATE recurring_rules SET title = ?, amount_cents = ?, day_of_month = ?, active = ?, category = ?, merchant = ?, note = ?, updated_at = ?
+        WHERE id = ?
+      `).run(next.title, next.amount_cents, next.day_of_month, next.active, next.category, next.merchant, next.note, new Date().toISOString(), row.id)
+      return this.#mapRule(this.db.prepare('SELECT * FROM recurring_rules WHERE id = ?').get(row.id))
+    })
+  }
+
+  /** 删除定期规则（规则只是配置，不是账目；已按规则生成的历史交易会保留）。 */
+  deleteRecurringRule({ id }) {
+    const res = this.db.prepare('DELETE FROM recurring_rules WHERE id = ?').run(requireText(id, '规则 id', 64))
+    if (res.changes === 0) throw new CashbookError('RULE_NOT_FOUND', `找不到定期规则"${String(id)}"`)
+    return { deleted: true }
+  }
+
+  /**
+   * 生成所有“已到期”的定期交易（幂等：每条规则每个月最多生成一笔）。
+   * 到期定义：规则启用中，且（该月早于当前月，或该月等于当前月且今天是记账日及之后）。
+   * 幂等键固定为 recurring:<规则id>:<YYYY-MM>，因此启动时执行 + 手动 sync 多次调用也不会重复入账。
+   * @param {{ todayIso?: string }} [options] todayIso 供测试注入固定日期
+   */
+  applyDueRecurring({ todayIso } = {}) {
+    const today = todayIso !== undefined ? (parseIsoDate(todayIso), todayIso) : localTodayIso()
+    const thisMonth = today.slice(0, 7)
+    const todayDay = Number(today.slice(8, 10))
+    const generated = []
+    const skipped = []
+    for (const rule of this.listRecurringRules()) {
+      // 从“上次已生成月份的下一个月”开始补齐；若还没生成过，则从规则起始月开始。
+      let cursor = rule.last_generated_month ? addMonths(rule.last_generated_month, 1) : rule.start_month
+      if (cmpMonth(cursor, rule.start_month) < 0) cursor = rule.start_month
+      while (cmpMonth(cursor, thisMonth) <= 0) {
+        const due = cmpMonth(cursor, thisMonth) < 0 || rule.day_of_month <= todayDay
+        // 本月还没到记账日（例如今天是 12 月 15 日、规则是每月 20 号）：
+        // 不能提前推进 last_generated_month，否则这个月到了 20 号再同步时会以为“已生成过”而漏掉这一笔。
+        // 直接跳出循环，等真正到期后再由下一次同步补齐。
+        if (!due) break
+        try {
+          const res = this.recordTransaction({
+            kind: rule.kind,
+            amountCents: rule.amount_cents,
+            idempotencyKey: `recurring:${rule.id}:${cursor}`,
+            account: rule.account || undefined,
+            fromAccount: rule.from_account || undefined,
+            toAccount: rule.to_account || undefined,
+            category: rule.category || undefined,
+            merchant: rule.merchant || undefined,
+            note: rule.note || undefined,
+            occurredOn: `${cursor}-${String(rule.day_of_month).padStart(2, '0')}`,
+            source: 'recurring',
+          })
+          if (!res.duplicated) generated.push(res.transaction)
+        } catch (err) {
+          // 账户被归档等情况下跳过该规则，但记录下来，交给调用方提示用户。
+          skipped.push({ rule: rule.title, reason: err instanceof Error ? err.message : String(err) })
+          break
+        }
+        this.db.prepare('UPDATE recurring_rules SET last_generated_month = ?, updated_at = ? WHERE id = ?')
+          .run(cursor, new Date().toISOString(), rule.id)
+        cursor = addMonths(cursor, 1)
+      }
+    }
+    return { generated, generated_count: generated.length, skipped }
+  }
+
+  // ---------- 账单提醒与备份 ----------
 
   /**
    * 查询未来 N 天内的信用卡账单日 / 还款日。

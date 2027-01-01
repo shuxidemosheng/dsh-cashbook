@@ -257,7 +257,10 @@ window.__ModuleLoader__.load({
               h('div', { style: S.card },
                 h('div', { style: S.cardLabel }, '本月净结余'),
                 h('div', { style: S.bigNum }, fmtYuan(summary.net_cents)),
-                h('div', { style: S.muted }, '收入减去支出')),
+                h('div', { style: S.muted },
+                  summary.adjustment_cents
+                    ? `收入减去支出（另有余额校准净影响 ${fmtYuan(summary.adjustment_cents)}，不计入收支）`
+                    : '收入减去支出')),
             )
           : null,
 
@@ -287,6 +290,27 @@ window.__ModuleLoader__.load({
                       h('div', { style: { width: `${pct}%`, height: '100%', background: barColor, borderRadius: 999 } })),
                   )
                 }),
+              ),
+            )
+          : null,
+
+        // 定期记账规则（启用中）
+        data && Array.isArray(data.recurring) && data.recurring.length > 0
+          ? h(
+              'div',
+              null,
+              h('h2', { style: S.sectionTitle }, '定期记账规则'),
+              h(
+                'div',
+                { style: S.card },
+                data.recurring.map((r) =>
+                  h('div', { key: r.id, style: S.row },
+                    h('div', null,
+                      h('div', { style: { fontWeight: 550 } }, r.title),
+                      h('div', { style: S.muted },
+                        `每月 ${r.day_of_month} 号 · ${r.kind === 'transfer' ? `${r.from_account} → ${r.to_account}` : r.account}${r.category ? ` · ${r.category}` : ''}`)),
+                    h('div', { style: { fontWeight: 650 } }, `¥${fmtCents(r.amount_cents)}`)),
+                ),
               ),
             )
           : null,

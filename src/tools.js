@@ -17,8 +17,10 @@
  *    因为它们在会话回放（replay）时也会运行，如果它们依赖实时状态，回放出来的历史卡片就会变样。
  */
 
+import { writeFileSync, mkdirSync, existsSync } from 'node:fs'
+import { dirname, resolve, isAbsolute } from 'node:path'
 import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
-import { ACCOUNT_TYPES, CashbookStore } from './store.js'
+import { ACCOUNT_TYPES, TX_SOURCES, CashbookStore } from './store.js'
 import { CashbookError, parseYuanToCents, formatCents, localTodayIso } from './money.js'
 
 /** 构造符合规范的显式 object schema 节点（统一声明 additionalProperties: false，拒绝模型乱塞多余字段）。 */
@@ -120,6 +122,69 @@ function maskMerchantText(merchant) {
   return `${chars[0]}${'*'.repeat(Math.min(4, chars.length - 2))}${chars[chars.length - 1]}`
 }
 
+/** 把账户余额列表渲染成一行摘要（记账、编辑、对账三个工具共用）。 */
+function renderBalancesText(accounts) {
+  return accounts.map((acc) => {
+    if (acc.type === 'credit') {
+      return acc.balance_cents < 0
+        ? `「${acc.name}」当前欠款 ¥${formatCents(-acc.balance_cents)}`
+        : `「${acc.name}」已无欠款`
+    }
+    return `「${acc.name}」余额 ¥${acc.balance_yuan}`
+  }).join('，')
+}
+
+/** 把定期规则渲染成一行摘要（纯函数）。 */
+function renderRuleLine(rule) {
+  const kindZh = KIND_LABELS[rule.kind] ?? rule.kind
+  const where = rule.kind === 'transfer'
+    ? `${rule.from_account} → ${rule.to_account}`
+    : `${rule.account}${rule.category ? ` · ${rule.category}` : ''}`
+  const status = rule.active ? '启用中' : '已停用'
+  const last = rule.last_generated_month ? `，已生成至 ${rule.last_generated_month}` : '，尚未生成'
+  return `- [${rule.id}] ${rule.title}：每月 ${rule.day_of_month} 号 ${kindZh} ¥${rule.amount_yuan}（${where}）｜${status}${last}`
+}
+
+/**
+ * 把导出数据行序列化为 CSV 文本（带 UTF-8 BOM，Excel 双击打开中文不乱码）。
+ * 安全细节：Excel 会把以 = + - @ 开头的单元格当公式执行（CSV 公式注入），文本单元格前加单引号让它按普通文本显示。
+ * @param {Array<object>} rows store.exportRows() 的返回值
+ */
+export function toCsvContent(rows) {
+  const header = ['日期', '类型', '分类', '金额(元)', '账户', '转出账户', '转入账户', '商户', '备注', '来源']
+  const cell = (value) => {
+    let text = value === null || value === undefined ? '' : String(value)
+    if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`
+    if (/[",\r\n]/.test(text)) text = `"${text.replace(/"/g, '""')}"`
+    return text
+  }
+  const lines = [header.join(',')]
+  for (const tx of rows) {
+    lines.push([
+      tx.occurred_on,
+      KIND_LABELS[tx.kind] ?? tx.kind,
+      tx.category,
+      tx.amount_yuan,
+      tx.account ?? '',
+      tx.from_account ?? '',
+      tx.to_account ?? '',
+      tx.merchant,
+      tx.note,
+      SOURCE_LABELS[tx.source] ?? tx.source,
+    ].map(cell).join(','))
+  }
+  return `\uFEFF${lines.join('\r\n')}\r\n`
+}
+
+/** 把导出数据行序列化为 JSON 文本（纯数据，便于二次处理或备份）。 */
+export function toJsonContent(rows, exportedAt) {
+  return `${JSON.stringify({
+    exported_at: exportedAt,
+    count: rows.length,
+    transactions: rows,
+  }, null, 2)}\n`
+}
+
 // ---------- 共享的输出 schema 片段（只读定义，注册后绝不修改） ----------
 
 const accountOutSpec = obj({
@@ -146,10 +211,53 @@ const txOutSpec = obj({
   occurred_on: { type: 'string', required: true },
   merchant: { type: 'string', required: true },
   note: { type: 'string', required: true },
+  // 交易来源：manual=手动记账，reconcile=余额校准（不计入收支统计），recurring=定期规则生成
+  source: { type: 'string', enum: [...TX_SOURCES], required: true },
+  // 是否已作废（作废后不计入余额与统计，但记录保留可恢复）
+  voided: { type: 'boolean', required: true },
   account: { type: 'string' },
   from_account: { type: 'string' },
   to_account: { type: 'string' },
 })
+
+/** 定期规则输出 schema（与 store.#mapRule 的字段一一对应；不适用字段统一为空字符串）。 */
+const ruleOutSpec = obj({
+  id: { type: 'string', required: true },
+  title: { type: 'string', required: true },
+  kind: { type: 'string', enum: ['expense', 'income', 'transfer'], required: true },
+  amount_cents: { type: 'integer', required: true },
+  amount_yuan: { type: 'string', required: true },
+  account: { type: 'string', required: true },
+  from_account: { type: 'string', required: true },
+  to_account: { type: 'string', required: true },
+  category: { type: 'string', required: true },
+  merchant: { type: 'string', required: true },
+  note: { type: 'string', required: true },
+  day_of_month: { type: 'integer', required: true },
+  start_month: { type: 'string', required: true },
+  active: { type: 'boolean', required: true },
+  last_generated_month: { type: 'string', required: true },
+})
+
+/** 分类输出 schema。 */
+const categoryOutSpec = obj({
+  name: { type: 'string', required: true },
+  kind: { type: 'string', enum: ['expense', 'income'], required: true },
+  aliases: { type: 'array', items: { type: 'string' }, required: true },
+  builtin: { type: 'boolean', required: true },
+})
+
+const SOURCE_LABELS = {
+  manual: '手动记账',
+  reconcile: '余额校准',
+  recurring: '定期规则',
+}
+
+const SOURCE_LABELS_EN = {
+  manual: 'manual',
+  reconcile: 'balance adjustment',
+  recurring: 'recurring rule',
+}
 
 // ---------- 审批门禁纯函数（由 index.js 在 tools/pre-execute 中调用） ----------
 
@@ -166,6 +274,14 @@ const txOutSpec = obj({
 export function needsApproval(toolName, args = {}) {
   if (toolName === 'cashbook_record' || toolName === 'cashbook_manage_account') return true
   if (toolName === 'cashbook_budget') return args?.action === 'set'
+  if (toolName === 'cashbook_edit_record') return true
+  if (toolName === 'cashbook_reconcile') return true
+  // 定期规则：只有 list 是只读；add / update / delete / sync（会真实生成交易）都必须审批。
+  // 注意这里用 !== 'list' 而不是枚举写操作：万一模型漏传 action，宁可多问一次也不能静默写入。
+  if (toolName === 'cashbook_recurring') return args?.action !== 'list'
+  if (toolName === 'cashbook_category') return args?.action !== 'list'
+  // 导出会把完整账单写成磁盘文件，属于数据出口操作，同样要求用户确认路径与范围。
+  if (toolName === 'cashbook_export') return true
   return false
 }
 
@@ -197,6 +313,31 @@ export function buildApprovalPrompt(toolName, args = {}) {
     const cat = args.category === '*' ? '全部支出总预算' : `分类「${args.category ?? '?'}」`
     zhText = `肥鱼钱包设置月度预算：${cat} 设为 ¥${args.amount ?? '?'}。是否保存？`
     enText = `Cashbook set monthly budget: ${args.category} = CNY ${args.amount ?? '?'}. Save?`
+  } else if (toolName === 'cashbook_edit_record') {
+    const idShort = String(args.id ?? '?').slice(0, 8)
+    if (args.action === 'void') {
+      zhText = `肥鱼钱包作废交易 ${idShort}…：原因「${args.reason ?? '未填写'}」。作废后不计入余额与统计（可恢复），是否继续？`
+      enText = `Cashbook void transaction ${idShort}... Reason: ${args.reason ?? 'n/a'}. Proceed?`
+    } else if (args.action === 'restore') {
+      zhText = `肥鱼钱包恢复已作废的交易 ${idShort}…，恢复后将重新计入余额与统计。是否继续？`
+      enText = `Cashbook restore voided transaction ${idShort}... Proceed?`
+    } else {
+      zhText = `肥鱼钱包修改交易 ${idShort}…${args.amount !== undefined ? `，新金额 ¥${args.amount}` : ''}。是否保存修改？`
+      enText = `Cashbook update transaction ${idShort}... Proceed?`
+    }
+  } else if (toolName === 'cashbook_reconcile') {
+    zhText = `肥鱼钱包余额校准：账户「${args.account ?? '?'}」按实际余额 ¥${args.actual_balance ?? '?'} 对账，系统将按差额生成一笔“余额调整”（不计入收支统计）。是否继续？`
+    enText = `Cashbook reconcile account "${args.account ?? '?'}" to CNY ${args.actual_balance ?? '?'} via a balance-adjustment entry. Proceed?`
+  } else if (toolName === 'cashbook_recurring') {
+    const actionZh = { add: '新增', update: '修改', delete: '删除', sync: '同步生成' }[args.action] ?? String(args.action)
+    zhText = `肥鱼钱包定期记账规则：${actionZh}规则${args.title ? `「${args.title}」` : ''}${args.amount ? `，金额 ¥${args.amount}` : ''}。是否继续？`
+    enText = `Cashbook recurring rule: ${args.action}${args.title ? ` "${args.title}"` : ''}. Proceed?`
+  } else if (toolName === 'cashbook_category') {
+    zhText = `肥鱼钱包分类管理：${args.action === 'add' ? `新增分类「${args.name ?? '?'}」` : `为分类「${args.name ?? '?'}」添加别名「${args.alias ?? '?'}」`}。是否继续？`
+    enText = `Cashbook category: ${args.action} "${args.name ?? '?'}". Proceed?`
+  } else if (toolName === 'cashbook_export') {
+    zhText = `肥鱼钱包导出账本：格式 ${String(args.format ?? 'csv').toUpperCase()}，写入文件 ${args.path ?? '?'}（仅包含有效交易，可能含完整商户名与备注）。是否允许写入？`
+    enText = `Cashbook export ledger as ${String(args.format ?? 'csv').toUpperCase()} to ${args.path ?? '?'}. Allow writing this file?`
   }
 
   return {
@@ -209,10 +350,10 @@ export function buildApprovalPrompt(toolName, args = {}) {
   }
 }
 
-// ---------- 7 个工具定义 ----------
+// ---------- 13 个工具定义 ----------
 
 /**
- * 根据已打开的 CashbookStore 实例构造 7 个工具定义。
+ * 根据已打开的 CashbookStore 实例构造 13 个工具定义。
  * 注意：每次插件加载调用一次，返回数组；不要跨实例共享定义闭包（闭包捕获了各自的 store 连接）。
  */
 export function buildCashbookTools(store) {
@@ -354,14 +495,7 @@ export function buildCashbookTools(store) {
       }),
       render: (_args, value) => {
         const tx = value.transaction
-        const balText = value.balances_after.map((acc) => {
-          if (acc.type === 'credit') {
-            return acc.balance_cents < 0
-              ? `「${acc.name}」当前欠款 ¥${formatCents(-acc.balance_cents)}`
-              : `「${acc.name}」已无欠款`
-          }
-          return `「${acc.name}」余额 ¥${acc.balance_yuan}`
-        }).join('，')
+        const balText = renderBalancesText(value.balances_after)
 
         if (value.duplicated && value.idempotency_mismatch) {
           return [{
@@ -429,6 +563,9 @@ export function buildCashbookTools(store) {
         expense_yuan: { type: 'string', required: true },
         net_cents: { type: 'integer', required: true },
         net_yuan: { type: 'string', required: true },
+        // 余额校准（对账产生的调整交易）的净影响：只改变账户余额，不计入收入/支出/预算
+        adjustment_cents: { type: 'integer', required: true },
+        adjustment_yuan: { type: 'string', required: true },
         expense_count: { type: 'integer', required: true },
         income_count: { type: 'integer', required: true },
         categories: {
@@ -463,6 +600,12 @@ export function buildCashbookTools(store) {
           `${value.month} 收支汇总（不含账户间转账）：`,
           `收入 ¥${value.income_yuan}（${value.income_count} 笔）｜支出 ¥${value.expense_yuan}（${value.expense_count} 笔）｜净结余 ${netText}`,
         ]
+        if (value.adjustment_cents !== 0) {
+          const adjText = value.adjustment_cents < 0
+            ? `-¥${formatCents(-value.adjustment_cents)}`
+            : `+¥${value.adjustment_yuan}`
+          lines.push(`另有余额校准净影响 ${adjText}（对账差额，只改变账户余额，不计入收支与预算）。`)
+        }
         if (value.categories.length > 0) {
           lines.push('支出分类排行：')
           for (const c of value.categories) {
@@ -623,6 +766,465 @@ export function buildCashbookTools(store) {
     },
   })
 
+  // ---------- v0.3.0 新增的 6 个工具 ----------
+
+  const editRecordTool = defineTool({
+    name: 'cashbook_edit_record',
+    description: [
+      '肥鱼钱包（写操作，需用户审批）：修改、作废或恢复一笔已有交易。',
+      'action="update"：修改金额 / 账户 / 分类 / 商户 / 备注 / 日期（不能改类型 kind；转账改账户用 from_account 和 to_account，其余用 account）。',
+      'action="void"：作废交易（软删除，必须提供 reason）。作废后余额、统计、查询都会自动排除这笔，但记录保留，可用 restore 恢复。',
+      'action="restore"：恢复已作废的交易。',
+      '定位交易用 id（也支持直接传该交易的幂等键 idempotency_key）。不知道 id 时先用 cashbook_recent 或 cashbook_query 查到再改，不要猜测 id。',
+    ].join('\n'),
+    parameters: {
+      action: { type: 'string', enum: ['update', 'void', 'restore'], required: true, description: 'update 修改；void 作废；restore 恢复' },
+      id: reqStr('要操作的交易 id（或该交易的 idempotency_key 幂等键）'),
+      amount: optStr('仅 update：新的金额（元正数字符串，如 "32.50"）'),
+      account: optStr('仅 update（非转账交易）：新的所属账户名'),
+      from_account: optStr('仅 update（转账交易）：新的转出账户名'),
+      to_account: optStr('仅 update（转账交易）：新的转入账户名'),
+      category: optStr('仅 update：新的分类（会按分类别名自动归并，如“吃饭”→“餐饮”）'),
+      merchant: optStr('仅 update：新的商户名'),
+      note: optStr('仅 update：新的备注'),
+      occurred_on: optStr('仅 update：新的发生日期（YYYY-MM-DD）'),
+      reason: optStr('action="void" 时必填：作废原因（最多 200 字，会写入审计记录）'),
+    },
+    output: {
+      schema: obj({
+        action: { type: 'string', required: true },
+        transaction: txOutSpec,
+        balances_after: { type: 'array', items: accountOutSpec, required: true },
+      }),
+      render: (_args, value) => {
+        const head = value.action === 'void'
+          ? '已作废交易（不再计入余额与统计，可用 action="restore" 恢复）：'
+          : value.action === 'restore'
+            ? '已恢复交易（重新计入余额与统计）：'
+            : '已修改交易：'
+        return [{
+          type: 'text',
+          text: `${head}\n${renderTxLine(value.transaction)}\n最新账户状态：${renderBalancesText(value.balances_after)}`,
+        }]
+      },
+    },
+    presentCall(args) {
+      const label = args.action === 'void' ? '作废' : args.action === 'restore' ? '恢复' : '修改'
+      return { card: 'generic', title: `肥鱼钱包：${label}交易 ${String(args.id ?? '').slice(0, 8)}` }
+    },
+    async execute(args) {
+      if (args.action === 'void') {
+        if (args.reason === undefined) {
+          throw new ToolArgsError(['action 为 "void" 时必须提供 reason（作废原因）'])
+        }
+        const res = await callCore(() => store.setTransactionVoid({ id: args.id, voided: true, reason: args.reason }))
+        return { action: 'void', transaction: res.transaction, balances_after: res.balancesAfter }
+      }
+      if (args.action === 'restore') {
+        const res = await callCore(() => store.setTransactionVoid({ id: args.id, voided: false }))
+        return { action: 'restore', transaction: res.transaction, balances_after: res.balancesAfter }
+      }
+      const patch = {}
+      if (args.amount !== undefined) patch.amountCents = await callCore(() => parseYuanToCents(args.amount))
+      if (args.account !== undefined) patch.account = args.account
+      if (args.from_account !== undefined) patch.fromAccount = args.from_account
+      if (args.to_account !== undefined) patch.toAccount = args.to_account
+      if (args.category !== undefined) patch.category = args.category
+      if (args.merchant !== undefined) patch.merchant = args.merchant
+      if (args.note !== undefined) patch.note = args.note
+      if (args.occurred_on !== undefined) patch.occurredOn = args.occurred_on
+      if (Object.keys(patch).length === 0) {
+        throw new ToolArgsError(['action 为 "update" 时至少要提供一个要修改的字段（amount / account / from_account / to_account / category / merchant / note / occurred_on）'])
+      }
+      const res = await callCore(() => store.updateTransaction({ id: args.id, patch }))
+      return { action: 'update', transaction: res.transaction, balances_after: res.balancesAfter }
+    },
+  })
+
+  const reconcileTool = defineTool({
+    name: 'cashbook_reconcile',
+    description: [
+      '肥鱼钱包（写操作，需用户审批）：余额校准 / 对账。',
+      '用户告知某账户的“实际余额 / 实际欠款”后调用：系统按差额自动生成一笔“余额调整”交易，让账本余额对上现实。',
+      'actual_balance 传元字符串：资产账户传正数（如 "520.50"）；信用账户欠款传负数（如 "-1200.00" 表示欠 1200 元），多还/溢缴传正数。',
+      '余额调整交易只改变账户余额，【不计入】收入、支出与预算统计；若账面与实际一致（差额为 0）则不会写入任何记录。',
+      'idempotency_key 必须为本次对账生成唯一稳定键，重试时复用同一个键。',
+    ].join('\n'),
+    parameters: {
+      account: reqStr('要对账的账户名'),
+      actual_balance: reqStr('用户给出的实际余额（元字符串，可带负号；信用账户欠款用负数，如 "-1200.00"）'),
+      idempotency_key: reqStr('幂等防重键：为本次对账生成的唯一稳定标识，重试必须复用'),
+    },
+    output: {
+      schema: obj({
+        changed: { type: 'boolean', required: true },
+        delta_cents: { type: 'integer', required: true },
+        delta_yuan: { type: 'string', required: true },
+        account: accountOutSpec,
+        transaction: txOutSpec,
+      }),
+      render: (_args, value) => {
+        if (!value.changed) {
+          return [{
+            type: 'text',
+            text: `「${value.account.name}」账面余额与实际一致，无需调整。\n${renderAccountLine(value.account)}`,
+          }]
+        }
+        const dirText = value.delta_cents > 0
+          ? `调增 ¥${value.delta_yuan}`
+          : `调减 ¥${formatCents(-value.delta_cents)}`
+        return [{
+          type: 'text',
+          text: `已生成余额调整交易（${dirText}，不计入收支统计）：\n${renderTxLine(value.transaction)}\n最新账户状态：${renderBalancesText([value.account])}`,
+        }]
+      },
+    },
+    presentCall(args) {
+      return { card: 'generic', title: `肥鱼钱包：对账 ${String(args.account ?? '')} → ¥${String(args.actual_balance ?? '')}` }
+    },
+    async execute(args) {
+      const actualBalanceCents = await callCore(() => parseYuanToCents(args.actual_balance, { allowNegative: true }))
+      const res = await callCore(() => store.reconcileAccount({
+        account: args.account,
+        actualBalanceCents,
+        idempotencyKey: args.idempotency_key,
+      }))
+      const out = {
+        changed: res.changed,
+        delta_cents: res.delta_cents,
+        delta_yuan: formatCents(res.delta_cents),
+        account: res.changed ? res.balancesAfter[0] : res.account,
+      }
+      if (res.changed) out.transaction = res.transaction
+      return out
+    },
+  })
+
+  const recurringTool = defineTool({
+    name: 'cashbook_recurring',
+    description: [
+      '肥鱼钱包：管理定期记账规则（房租、工资、订阅扣款等每月固定收支）。',
+      'action="list"（只读，免审批）：列出定期规则；action="add" / "update" / "delete" / "sync" 均为写操作，需用户审批。',
+      '规则按“每月第 day_of_month 号（1~28）”重复。add 需要 title、kind、amount、day_of_month，以及账户（expense/income 传 account；transfer 传 from_account 和 to_account）。',
+      'action="sync"：把所有“已到期但尚未生成”的规则月份补齐为真实交易（幂等，重复调用不会重复入账）。',
+      '删除规则不会删除已经生成的历史交易。',
+    ].join('\n'),
+    parameters: {
+      action: { type: 'string', enum: ['list', 'add', 'update', 'delete', 'sync'], required: true, description: 'list 查看；add 新增；update 修改；delete 删除；sync 补齐到期交易' },
+      id: optStr('规则 id（update / delete 时必填，可从 action="list" 结果中获取）'),
+      title: optStr('规则名称（add 时必填，如 "房租"、"工资"）'),
+      kind: optStr('交易类型（add 时必填）：expense / income / transfer', { enum: ['expense', 'income', 'transfer'] }),
+      amount: optStr('每月金额（元正数字符串，如 "2500.00"；add 时必填）'),
+      account: optStr('expense / income 的所属账户名'),
+      from_account: optStr('transfer 的转出账户名'),
+      to_account: optStr('transfer 的转入账户名'),
+      category: optStr('分类（会按别名自动归并）'),
+      merchant: optStr('商户或交易对方名称（可选）'),
+      note: optStr('备注（可选）'),
+      day_of_month: optInt('每月记账日（1~28 的整数，保证每个月都有这一天；add 时必填）'),
+      start_month: optStr('规则生效起始月份 YYYY-MM（可选，默认当前月）'),
+      active: optBool('仅 update：true 启用 / false 停用规则'),
+      include_inactive: optBool('仅 list：是否同时列出已停用的规则，默认 false'),
+    },
+    output: {
+      schema: obj({
+        action: { type: 'string', required: true },
+        rules: { type: 'array', items: ruleOutSpec, required: true },
+        generated: { type: 'array', items: txOutSpec, required: true },
+        generated_count: { type: 'integer', required: true },
+        skipped: {
+          type: 'array',
+          required: true,
+          items: obj({
+            rule: { type: 'string', required: true },
+            reason: { type: 'string', required: true },
+          }),
+        },
+      }),
+      render: (_args, value) => {
+        const lines = []
+        if (value.action === 'sync') {
+          if (value.generated_count === 0) {
+            lines.push('本次同步没有新生成的定期交易（启用中的规则都已生成到当前月份，或本月尚未到记账日）。')
+          } else {
+            lines.push(`本次同步生成 ${value.generated_count} 笔定期交易：`)
+            for (const tx of value.generated) lines.push(`- ${renderTxLine(tx)}`)
+          }
+          for (const s of value.skipped) lines.push(`- 已跳过规则「${s.rule}」：${s.reason}`)
+        } else if (value.action === 'add') {
+          lines.push('已新增定期记账规则。')
+        } else if (value.action === 'update') {
+          lines.push('已更新定期记账规则（不影响已生成的历史交易）。')
+        } else if (value.action === 'delete') {
+          lines.push('已删除定期记账规则（此前按规则生成的历史交易保留）。')
+        }
+        if (value.rules.length === 0) {
+          lines.push('当前没有定期记账规则。可用 action="add" 新增，例如“每月 1 号房租 2500 元”“每月 10 号工资 12000 元”。')
+        } else {
+          lines.push(`${value.action === 'list' ? '当前' : '现有'}定期规则共 ${value.rules.length} 条：`)
+          for (const r of value.rules) lines.push(renderRuleLine(r))
+        }
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
+    presentCall(args) {
+      const actionZh = { add: '新增', update: '修改', delete: '删除', sync: '同步生成' }[args.action] ?? '管理'
+      return { card: 'generic', title: `肥鱼钱包：${actionZh}定期规则${args.title ? ` ${args.title}` : ''}` }
+    },
+    async execute(args) {
+      const allRules = () => callCore(() => store.listRecurringRules({ includeInactive: true }))
+      if (args.action === 'list') {
+        const rules = await callCore(() => store.listRecurringRules({ includeInactive: args.include_inactive === true }))
+        return { action: 'list', rules, generated: [], generated_count: 0, skipped: [] }
+      }
+      if (args.action === 'sync') {
+        const res = await callCore(() => store.applyDueRecurring())
+        return {
+          action: 'sync',
+          rules: await allRules(),
+          generated: res.generated,
+          generated_count: res.generated_count,
+          skipped: res.skipped,
+        }
+      }
+      if (args.action === 'add') {
+        if (args.title === undefined) throw new ToolArgsError(['action 为 "add" 时必须提供 title（规则名称）'])
+        if (args.kind === undefined) throw new ToolArgsError(['action 为 "add" 时必须提供 kind（expense / income / transfer）'])
+        if (args.amount === undefined) throw new ToolArgsError(['action 为 "add" 时必须提供 amount（元正数字符串）'])
+        if (args.day_of_month === undefined) throw new ToolArgsError(['action 为 "add" 时必须提供 day_of_month（每月几号，1~28）'])
+        const amountCents = await callCore(() => parseYuanToCents(args.amount))
+        await callCore(() => store.addRecurringRule({
+          title: args.title,
+          kind: args.kind,
+          amountCents,
+          dayOfMonth: args.day_of_month,
+          ...(args.start_month !== undefined ? { startMonth: args.start_month } : {}),
+          ...(args.account !== undefined ? { account: args.account } : {}),
+          ...(args.from_account !== undefined ? { fromAccount: args.from_account } : {}),
+          ...(args.to_account !== undefined ? { toAccount: args.to_account } : {}),
+          ...(args.category !== undefined ? { category: args.category } : {}),
+          ...(args.merchant !== undefined ? { merchant: args.merchant } : {}),
+          ...(args.note !== undefined ? { note: args.note } : {}),
+        }))
+        return { action: 'add', rules: await allRules(), generated: [], generated_count: 0, skipped: [] }
+      }
+      if (args.id === undefined) {
+        throw new ToolArgsError([`action 为 "${args.action}" 时必须提供 id（可先用 action="list" 查看规则 id）`])
+      }
+      if (args.action === 'delete') {
+        await callCore(() => store.deleteRecurringRule({ id: args.id }))
+        return { action: 'delete', rules: await allRules(), generated: [], generated_count: 0, skipped: [] }
+      }
+      const patch = {}
+      if (args.title !== undefined) patch.title = args.title
+      if (args.amount !== undefined) patch.amountCents = await callCore(() => parseYuanToCents(args.amount))
+      if (args.day_of_month !== undefined) patch.dayOfMonth = args.day_of_month
+      if (args.active !== undefined) patch.active = args.active
+      if (args.category !== undefined) patch.category = args.category
+      if (args.merchant !== undefined) patch.merchant = args.merchant
+      if (args.note !== undefined) patch.note = args.note
+      if (Object.keys(patch).length === 0) {
+        throw new ToolArgsError(['action 为 "update" 时至少要提供一个要修改的字段（title / amount / day_of_month / active / category / merchant / note）'])
+      }
+      await callCore(() => store.updateRecurringRule({ id: args.id, patch }))
+      return { action: 'update', rules: await allRules(), generated: [], generated_count: 0, skipped: [] }
+    },
+  })
+
+  const categoryTool = defineTool({
+    name: 'cashbook_category',
+    description: [
+      '肥鱼钱包：管理记账分类与分类别名。',
+      'action="list"（只读，免审批）：列出全部分类及其别名。',
+      'action="add"（写操作，需用户审批）：新增自定义分类（可同时带别名列表）。',
+      'action="alias"（写操作，需用户审批）：给已有分类追加一个别名，例如给“餐饮”加别名“食堂”，之后记账写“食堂”会自动归入“餐饮”。',
+    ].join('\n'),
+    parameters: {
+      action: { type: 'string', enum: ['list', 'add', 'alias'], required: true, description: 'list 查看；add 新增分类；alias 追加别名' },
+      name: optStr('分类名（add 时为新建分类名；alias 时为已有分类名）'),
+      kind: optStr('仅 add：分类类型 expense（支出）或 income（收入）', { enum: ['expense', 'income'] }),
+      aliases: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '仅 add：别名列表（可选），例如 ["食堂", "夜宵"]',
+      },
+      alias: optStr('仅 alias：要追加到已有分类的单个别名'),
+    },
+    output: {
+      schema: obj({
+        action: { type: 'string', required: true },
+        categories: { type: 'array', items: categoryOutSpec, required: true },
+      }),
+      render: (_args, value) => {
+        const expense = value.categories.filter((c) => c.kind === 'expense')
+        const income = value.categories.filter((c) => c.kind === 'income')
+        const fmtList = (list) => list.map((c) => (c.aliases.length > 0 ? `${c.name}（${c.aliases.join('、')}）` : c.name)).join('；')
+        const head = value.action === 'add'
+          ? '已新增分类。'
+          : value.action === 'alias'
+            ? '已追加分类别名。'
+            : '当前分类列表（括号内为别名，记账时写别名会自动归并到标准分类）：'
+        const lines = [head]
+        if (expense.length > 0) lines.push(`支出分类：${fmtList(expense)}`)
+        if (income.length > 0) lines.push(`收入分类：${fmtList(income)}`)
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
+    presentCall(args) {
+      return {
+        card: 'generic',
+        title: args.action === 'add' ? `肥鱼钱包：新增分类 ${args.name ?? ''}` : `肥鱼钱包：分类 ${args.name ?? ''} 追加别名`,
+      }
+    },
+    async execute(args) {
+      if (args.action === 'list') {
+        return { action: 'list', categories: await callCore(() => store.listCategories()) }
+      }
+      if (args.action === 'add') {
+        if (args.name === undefined) throw new ToolArgsError(['action 为 "add" 时必须提供 name（分类名）'])
+        if (args.kind === undefined) throw new ToolArgsError(['action 为 "add" 时必须提供 kind（expense 或 income）'])
+        await callCore(() => store.addCategory({ name: args.name, kind: args.kind, aliases: args.aliases ?? [] }))
+        return { action: 'add', categories: await callCore(() => store.listCategories()) }
+      }
+      if (args.name === undefined) throw new ToolArgsError(['action 为 "alias" 时必须提供 name（已有分类名）'])
+      if (args.alias === undefined) throw new ToolArgsError(['action 为 "alias" 时必须提供 alias（要追加的别名）'])
+      await callCore(() => store.addCategoryAlias({ name: args.name, alias: args.alias }))
+      return { action: 'alias', categories: await callCore(() => store.listCategories()) }
+    },
+  })
+
+  const queryTool = defineTool({
+    name: 'cashbook_query',
+    description: [
+      '肥鱼钱包（只读）：按条件查询流水（只包含有效交易，已作废的自动排除）。',
+      '可按日期范围（date_from / date_to，均含当天）、类型（kind）、分类（category，支持别名归并）、账户（account，转账时转出或转入匹配都算）、关键词（keyword，匹配商户名和备注）组合筛选。',
+      '最多返回 50 笔（默认 20 笔）；totals 是满足筛选条件的全部记录的合计（不受 limit 截断），可直接用于回答“这个月打车一共花了多少”这类问题。',
+      '默认对商户名脱敏（如“星**啡”），只有用户明确要求看完整商户名时才传 mask_merchant=false。',
+    ].join('\n'),
+    parameters: {
+      date_from: optStr('起始日期（YYYY-MM-DD，含当天）'),
+      date_to: optStr('结束日期（YYYY-MM-DD，含当天）'),
+      kind: optStr('按类型筛选：expense / income / transfer', { enum: ['expense', 'income', 'transfer'] }),
+      category: optStr('按分类筛选（如“餐饮”；写别名如“吃饭”会自动归并）'),
+      account: optStr('按账户名筛选（转账时转出或转入账户匹配都算）'),
+      keyword: optStr('在商户名和备注中模糊搜索的关键词'),
+      limit: optInt('最多返回多少笔，1~50 的整数，默认 20'),
+      mask_merchant: optBool('是否对商户名脱敏，默认 true。仅在用户明确要看完整商户名时传 false'),
+    },
+    output: {
+      schema: obj({
+        count: { type: 'integer', required: true },
+        mask_merchant: { type: 'boolean', required: true },
+        items: { type: 'array', items: txOutSpec, required: true },
+        totals: obj({
+          expense_cents: { type: 'integer', required: true },
+          expense_yuan: { type: 'string', required: true },
+          income_cents: { type: 'integer', required: true },
+          income_yuan: { type: 'string', required: true },
+        }),
+      }),
+      render: (_args, value) => {
+        const totalText = `合计（满足筛选条件的全部记录，不受条数上限影响）：支出 ¥${value.totals.expense_yuan}，收入 ¥${value.totals.income_yuan}`
+        if (value.items.length === 0) {
+          return [{ type: 'text', text: `没有符合条件的交易记录。\n${totalText}` }]
+        }
+        const lines = value.items.map((tx) => {
+          const sourcePart = tx.source !== 'manual' ? `（${SOURCE_LABELS[tx.source] ?? tx.source}）` : ''
+          const notePart = tx.note ? `（备注：${tx.note}）` : ''
+          return `- ${renderTxLine(tx, value.mask_merchant)}${sourcePart}${notePart}`
+        })
+        return [{
+          type: 'text',
+          text: `查询到 ${value.count} 笔交易（商户${value.mask_merchant ? '已脱敏' : '未脱敏'}）：\n${lines.join('\n')}\n${totalText}`,
+        }]
+      },
+    },
+    isConcurrencySafe: () => true,
+    async execute(args) {
+      const limit = args.limit ?? 20
+      const mask = args.mask_merchant !== false
+      const input = { limit }
+      if (args.date_from !== undefined) input.dateFrom = args.date_from
+      if (args.date_to !== undefined) input.dateTo = args.date_to
+      if (args.kind !== undefined) input.kind = args.kind
+      if (args.category !== undefined) input.category = args.category
+      if (args.account !== undefined) input.account = args.account
+      if (args.keyword !== undefined) input.keyword = args.keyword
+      const result = await callCore(() => store.query(input))
+      return {
+        count: result.count,
+        mask_merchant: mask,
+        // 与 cashbook_recent 一致：规范值本身也脱敏，从源头控制隐私进入模型上下文
+        items: result.items.map((tx) => ({
+          ...tx,
+          merchant: mask && tx.merchant ? maskMerchantText(tx.merchant) : tx.merchant,
+        })),
+        totals: result.totals,
+      }
+    },
+  })
+
+  const exportTool = defineTool({
+    name: 'cashbook_export',
+    description: [
+      '肥鱼钱包（写操作，需用户审批）：把有效交易导出为 CSV（带 BOM，Excel 直接打开不乱码）或 JSON 文件。',
+      'path 必须是绝对路径；为避免覆盖已有文件，目标文件已存在时会拒绝写入。',
+      '导出内容包含完整商户名和备注（这是给用户自己的文件，不做脱敏）；已作废交易不导出。',
+      '可用 date_from / date_to 限定导出范围（含当天）。',
+    ].join('\n'),
+    parameters: {
+      format: { type: 'string', enum: ['csv', 'json'], required: true, description: 'csv（表格，可直接用 Excel 打开）或 json（纯数据）' },
+      path: reqStr('导出目标文件的绝对路径（如 "D:\\\\账本导出\\\\cashbook-2026-12.csv" 或 "/home/user/cashbook.json"）'),
+      date_from: optStr('可选：只导出该日期及之后的交易（YYYY-MM-DD）'),
+      date_to: optStr('可选：只导出该日期及之前的交易（YYYY-MM-DD）'),
+    },
+    output: {
+      schema: obj({
+        path: { type: 'string', required: true },
+        format: { type: 'string', required: true },
+        row_count: { type: 'integer', required: true },
+        bytes: { type: 'integer', required: true },
+      }),
+      render: (_args, value) => [{
+        type: 'text',
+        text: `已导出 ${value.row_count} 笔有效交易到 ${value.path}（${value.format.toUpperCase()}，${value.bytes} 字节）。`,
+      }],
+    },
+    presentCall(args) {
+      return { card: 'generic', title: `肥鱼钱包：导出 ${String(args.format ?? '').toUpperCase()} 到 ${String(args.path ?? '')}` }
+    },
+    async execute(args) {
+      if (!isAbsolute(args.path)) {
+        throw new ToolArgsError([`path 必须是绝对路径，收到 "${args.path}"。请向用户确认导出目录后传入完整绝对路径。`])
+      }
+      const rows = await callCore(() => store.exportRows({
+        ...(args.date_from !== undefined ? { dateFrom: args.date_from } : {}),
+        ...(args.date_to !== undefined ? { dateTo: args.date_to } : {}),
+      }))
+      const target = resolve(args.path)
+      if (existsSync(target)) {
+        throw new ToolArgsError([`目标文件已存在，为避免覆盖已有文件已中止：${target}。请换一个新的文件名。`])
+      }
+      const content = args.format === 'json'
+        ? toJsonContent(rows, new Date().toISOString())
+        : toCsvContent(rows)
+      try {
+        mkdirSync(dirname(target), { recursive: true })
+        // flag 'wx'：文件不存在才创建，存在则报 EEXIST。即使前面的 existsSync 与这里之间被别的进程抢先创建，也不会覆盖。
+        writeFileSync(target, content, { encoding: 'utf8', flag: 'wx' })
+      } catch (err) {
+        if (err && err.code === 'EEXIST') {
+          throw new ToolArgsError([`目标文件已存在，为避免覆盖已有文件已中止：${target}`])
+        }
+        if (err && ['EACCES', 'EPERM', 'ENOENT', 'EISDIR', 'ENOTDIR'].includes(err.code)) {
+          throw new ToolArgsError([`无法写入导出文件 ${target}（${err.code}）。请检查路径是否合法、目录是否有写权限。`])
+        }
+        throw err
+      }
+      return { path: target, format: args.format, row_count: rows.length, bytes: Buffer.byteLength(content, 'utf8') }
+    },
+  })
+
   return [
     accountsTool,
     manageAccountTool,
@@ -631,6 +1233,12 @@ export function buildCashbookTools(store) {
     recentTool,
     budgetTool,
     billsTool,
+    editRecordTool,
+    reconcileTool,
+    recurringTool,
+    categoryTool,
+    queryTool,
+    exportTool,
   ]
 }
 
@@ -643,4 +1251,10 @@ export const CASHBOOK_TOOL_NAMES = [
   'cashbook_recent',
   'cashbook_budget',
   'cashbook_bills',
+  'cashbook_edit_record',
+  'cashbook_reconcile',
+  'cashbook_recurring',
+  'cashbook_category',
+  'cashbook_query',
+  'cashbook_export',
 ]

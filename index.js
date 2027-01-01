@@ -58,7 +58,7 @@ export function apply(ctx, config = {}) {
 
   const store = new CashbookStore({ dbPath })
 
-  // 注册 7 个 cashbook_* 工具（工具 schema 与 execute 实现见 src/tools.js）。
+  // 注册 13 个 cashbook_* 工具（工具 schema 与 execute 实现见 src/tools.js）。
   const tools = buildCashbookTools(store)
   for (const tool of tools) {
     ctx.tools.register(tool)

@@ -43,6 +43,9 @@ test('GET 看板接口返回 200、no-store 与完整概览字段', async () => 
     assert.equal(body.summary.expense_cents, 1250)
     assert.equal(body.recent.length, 1)
     assert.ok(body.bills && Array.isArray(body.bills.events))
+    assert.ok(Array.isArray(body.recurring), '看板接口返回定期规则数组（v0.3.0）')
+    assert.equal(body.recurring.length, 0)
+    assert.equal(typeof body.summary.adjustment_cents, 'number', '汇总包含余额校准净影响字段')
   } finally {
     store.close()
   }

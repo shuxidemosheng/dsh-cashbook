@@ -35,6 +35,8 @@ export function buildOverviewPayload(store) {
     summary: store.summary({ month }),
     recent: store.recent({ limit: 8 }).items,
     bills: store.upcomingBills({ days: 30 }),
+    // v0.3.0：看板展示启用中的定期记账规则（只读）
+    recurring: store.listRecurringRules(),
   }
 }
 

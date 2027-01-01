@@ -12,8 +12,9 @@ import assert from 'node:assert/strict'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { CashbookStore } from '../src/store.js'
-import { CashbookError } from '../src/money.js'
+import { CashbookError, localTodayIso } from '../src/money.js'
 
 /** 造一个建好三类典型账户的内存账本，方便每个用例直接记账。 */
 function makeStore() {
@@ -255,4 +256,306 @@ test('文件持久化 + VACUUM INTO 备份一致性 + 拒绝覆盖已有备份�
   assert.equal(balanceOf(backupStore, '测试钱包'), 100000 - 1234)
   assert.equal(backupStore.summary({ month: '2026-12' }).expense_cents, 1234)
   backupStore.close()
+})
+
+// ---------- v0.3.0 新增能力的测试 ----------
+
+test('v0.2 旧账本无损升级：自动补列建索引、历史数据不变、可继续作废与设置定期规则', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'cashbook-migrate-'))
+  const dbPath = path.join(dir, 'legacy-v02.sqlite')
+
+  // 用 v0.2 的原始建表语句手工造一个“旧账本”：transactions 没有 voided_at / void_reason / updated_at / source 列，
+  // 也没有 categories 与 recurring_rules 两张新表。
+  const legacy = new DatabaseSync(dbPath)
+  legacy.exec(`
+    CREATE TABLE accounts (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL UNIQUE,
+      type TEXT NOT NULL CHECK (type IN ('cash', 'bank', 'credit', 'other')),
+      initial_balance_cents INTEGER NOT NULL DEFAULT 0,
+      credit_limit_cents INTEGER CHECK (credit_limit_cents IS NULL OR credit_limit_cents >= 0),
+      billing_day INTEGER CHECK (billing_day IS NULL OR (billing_day BETWEEN 1 AND 31)),
+      due_day INTEGER CHECK (due_day IS NULL OR (due_day BETWEEN 1 AND 31)),
+      archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
+      created_at TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE transactions (
+      id TEXT PRIMARY KEY,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      kind TEXT NOT NULL CHECK (kind IN ('expense', 'income', 'transfer')),
+      amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+      account_id TEXT REFERENCES accounts(id),
+      from_account_id TEXT REFERENCES accounts(id),
+      to_account_id TEXT REFERENCES accounts(id),
+      category TEXT NOT NULL,
+      merchant TEXT,
+      note TEXT,
+      occurred_on TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE budgets (
+      category TEXT NOT NULL,
+      period TEXT NOT NULL DEFAULT 'monthly' CHECK (period = 'monthly'),
+      amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (category, period)
+    ) STRICT;
+    INSERT INTO accounts VALUES ('acc-old', '旧钱包', 'cash', 100000, NULL, NULL, NULL, 0, '2026-12-01T00:00:00.000Z');
+    INSERT INTO transactions VALUES ('tx-old', 'legacy-key-1', 'expense', 3258, 'acc-old', NULL, NULL, '餐饮', '旧商户', '旧备注', '2026-12-10', '2026-12-10T00:00:00.000Z');
+  `)
+  legacy.close()
+
+  const store = new CashbookStore({ dbPath })
+  try {
+    const cols = store.db.prepare('PRAGMA table_info(transactions)').all().map((c) => c.name)
+    for (const col of ['voided_at', 'void_reason', 'updated_at', 'source']) {
+      assert.ok(cols.includes(col), `迁移后 transactions 应有 ${col} 列`)
+    }
+    const indexes = store.db.prepare('PRAGMA index_list(transactions)').all().map((i) => i.name)
+    assert.ok(indexes.includes('idx_tx_voided'), '迁移后应补建 voided_at 索引')
+
+    // 历史数据原样保留，且新字段有合理默认值
+    assert.equal(balanceOf(store, '旧钱包'), 100000 - 3258)
+    const recent = store.recent({ limit: 5 })
+    assert.equal(recent.count, 1)
+    assert.equal(recent.items[0].id, 'tx-old')
+    assert.equal(recent.items[0].source, 'manual')
+    assert.equal(recent.items[0].voided, false)
+    assert.equal(store.summary({ month: '2026-12' }).expense_cents, 3258)
+
+    // 内置分类已补齐，旧账本立刻可以使用分类别名
+    assert.ok(store.listCategories().length >= 18)
+    assert.equal(store.normalizeCategory('expense', '吃饭'), '餐饮')
+
+    // 旧交易可以正常作废与恢复
+    store.setTransactionVoid({ id: 'tx-old', voided: true, reason: '迁移后测试' })
+    assert.equal(balanceOf(store, '旧钱包'), 100000)
+    store.setTransactionVoid({ id: 'tx-old', voided: false })
+    assert.equal(balanceOf(store, '旧钱包'), 100000 - 3258)
+
+    // 旧账本也能直接新增定期规则
+    const rule = store.addRecurringRule({ title: '旧库房租', kind: 'expense', amountCents: 1000, dayOfMonth: 5, account: '旧钱包', startMonth: '2027-01' })
+    assert.equal(rule.active, true)
+  } finally {
+    store.close()
+  }
+
+  // 再打开一次：验证迁移幂等（列/索引已存在时不报错、数据仍在）
+  const reopened = new CashbookStore({ dbPath })
+  assert.equal(balanceOf(reopened, '旧钱包'), 100000 - 3258)
+  reopened.close()
+})
+
+test('编辑、作废与恢复：余额和统计随状态正确变化，作废交易不可编辑', () => {
+  const store = makeStore()
+  try {
+    const rec = store.recordTransaction({
+      kind: 'expense', amountCents: 5000, account: '微信零钱', category: '餐饮',
+      idempotencyKey: 'edit-1', occurredOn: '2026-12-10',
+    })
+    const id = rec.transaction.id
+
+    // 修改金额 + 分类别名归并（吃饭 -> 餐饮）+ 换账户
+    const upd = store.updateTransaction({ id, patch: { amountCents: 6000, category: '吃饭', account: '招行储蓄卡' } })
+    assert.equal(upd.transaction.amount_cents, 6000)
+    assert.equal(upd.transaction.category, '餐饮')
+    assert.equal(upd.transaction.account, '招行储蓄卡')
+    assert.equal(balanceOf(store, '微信零钱'), 50000, '原账户余额恢复')
+    assert.equal(balanceOf(store, '招行储蓄卡'), 1000000 - 6000)
+
+    // 作废必须填写原因
+    assert.throws(() => store.setTransactionVoid({ id, voided: true }), CashbookError)
+    const voided = store.setTransactionVoid({ id, voided: true, reason: '记错了' })
+    assert.equal(voided.transaction.voided, true)
+    assert.equal(balanceOf(store, '招行储蓄卡'), 1000000, '作废后余额不再扣除')
+    assert.equal(store.summary({ month: '2026-12' }).expense_cents, 0)
+    assert.equal(store.recent({ limit: 10 }).count, 0, 'recent 只返回有效交易')
+    assert.equal(store.query({}).count, 0)
+    assert.throws(() => store.updateTransaction({ id, patch: { amountCents: 100 } }), /作废/)
+    assert.throws(() => store.setTransactionVoid({ id, voided: true, reason: '再作废' }), /已经处于作废/)
+
+    // 恢复后重新计入余额与统计
+    const restored = store.setTransactionVoid({ id, voided: false })
+    assert.equal(restored.transaction.voided, false)
+    assert.equal(balanceOf(store, '招行储蓄卡'), 1000000 - 6000)
+    assert.equal(store.summary({ month: '2026-12' }).expense_cents, 6000)
+    assert.throws(() => store.setTransactionVoid({ id, voided: false }), /未被作废/)
+  } finally {
+    store.close()
+  }
+})
+
+test('余额校准：差额生成余额调整交易，只改余额不计入收支与预算，一致时不写库', () => {
+  const store = makeStore()
+  const today = localTodayIso()
+  const month = today.slice(0, 7)
+  try {
+    store.recordTransaction({ kind: 'expense', amountCents: 3258, account: '微信零钱', category: '餐饮', idempotencyKey: 'rec-base', occurredOn: today })
+
+    // 账面 467.42，实际 500.00 -> 调增 32.58
+    const r1 = store.reconcileAccount({ account: '微信零钱', actualBalanceCents: 50000, idempotencyKey: 'reconcile-1' })
+    assert.equal(r1.changed, true)
+    assert.equal(r1.delta_cents, 3258)
+    assert.equal(r1.transaction.source, 'reconcile')
+    assert.equal(r1.transaction.category, '余额调整')
+    assert.equal(balanceOf(store, '微信零钱'), 50000)
+
+    // 统计：支出仍只有 32.58；调整额 +32.58 单列，不计入收入/支出
+    const sum = store.summary({ month })
+    assert.equal(sum.expense_cents, 3258)
+    assert.equal(sum.income_cents, 0)
+    assert.equal(sum.adjustment_cents, 3258)
+
+    // 预算执行同样不受余额调整影响
+    store.setBudget({ category: '*', amountCents: 10000 })
+    assert.equal(store.summary({ month }).budgets[0].spent_cents, 3258)
+
+    // 信用账户：欠款 200 -> 实际欠 150（净资产 -15000 分）-> 调增 50 元
+    store.recordTransaction({ kind: 'expense', amountCents: 20000, account: '招行信用卡', category: '购物', idempotencyKey: 'rec-cc', occurredOn: today })
+    const r2 = store.reconcileAccount({ account: '招行信用卡', actualBalanceCents: -15000, idempotencyKey: 'reconcile-2' })
+    assert.equal(r2.delta_cents, 5000)
+    assert.equal(balanceOf(store, '招行信用卡'), -15000)
+
+    // 账面与实际一致时不生成任何交易
+    const before = store.recent({ limit: 50 }).count
+    const r3 = store.reconcileAccount({ account: '微信零钱', actualBalanceCents: 50000, idempotencyKey: 'reconcile-3' })
+    assert.equal(r3.changed, false)
+    assert.equal(r3.delta_cents, 0)
+    assert.equal(store.recent({ limit: 50 }).count, before, '差额为 0 不应写入记录')
+  } finally {
+    store.close()
+  }
+})
+
+test('定期规则：按月补齐生成、幂等不重复、未到记账日不提前推进、停用与删除', () => {
+  const store = makeStore()
+  try {
+    const rent = store.addRecurringRule({
+      title: '房租', kind: 'expense', amountCents: 250000, dayOfMonth: 1,
+      account: '招行储蓄卡', category: '房租', startMonth: '2026-10',
+    })
+    assert.equal(rent.category, '居住', '分类别名“房租”应归并到“居住”')
+
+    // 今天是 2026-12-15：10/1、11/1、12/1 三个月都已到期
+    const first = store.applyDueRecurring({ todayIso: '2026-12-15' })
+    assert.equal(first.generated_count, 3)
+    assert.deepEqual(first.generated.map((t) => t.occurred_on), ['2026-10-01', '2026-11-01', '2026-12-01'])
+    assert.ok(first.generated.every((t) => t.source === 'recurring'))
+    assert.equal(store.listRecurringRules()[0].last_generated_month, '2026-12')
+
+    // 重复同步不会重复入账
+    const second = store.applyDueRecurring({ todayIso: '2026-12-15' })
+    assert.equal(second.generated_count, 0)
+    assert.equal(store.summary({ month: '2026-11' }).expense_cents, 250000)
+
+    // 每月 20 号的规则：12-15 还没到记账日，不能生成，也不能把 last_generated_month 提前推进
+    const fixed = store.addRecurringRule({
+      title: '固定扣款', kind: 'expense', amountCents: 3000, dayOfMonth: 20,
+      account: '微信零钱', startMonth: '2026-12',
+    })
+    const early = store.applyDueRecurring({ todayIso: '2026-12-15' })
+    assert.equal(early.generated_count, 0)
+    const afterEarly = store.listRecurringRules().find((r) => r.id === fixed.id)
+    assert.equal(afterEarly.last_generated_month, '', '未到期时不能提前标记已生成')
+
+    // 到了 20 号再同步就能补上这一笔
+    const onDay = store.applyDueRecurring({ todayIso: '2026-12-20' })
+    assert.equal(onDay.generated_count, 1)
+    assert.equal(onDay.generated[0].occurred_on, '2026-12-20')
+    assert.equal(onDay.generated[0].amount_cents, 3000)
+
+    // 停用房租规则后不再生成；修改固定扣款金额只影响后续月份
+    store.updateRecurringRule({ id: rent.id, patch: { active: false } })
+    store.updateRecurringRule({ id: fixed.id, patch: { amountCents: 4000 } })
+    const jan = store.applyDueRecurring({ todayIso: '2027-01-25' })
+    assert.equal(jan.generated_count, 1)
+    assert.equal(jan.generated[0].amount_cents, 4000)
+    assert.equal(jan.generated[0].occurred_on, '2027-01-20')
+
+    // 删除规则：规则消失，但此前生成的历史交易保留
+    const txBefore = store.recent({ limit: 50 }).count
+    store.deleteRecurringRule({ id: rent.id })
+    assert.equal(store.listRecurringRules({ includeInactive: true }).some((r) => r.id === rent.id), false)
+    assert.equal(store.recent({ limit: 50 }).count, txBefore)
+    assert.throws(() => store.deleteRecurringRule({ id: rent.id }), CashbookError)
+  } finally {
+    store.close()
+  }
+})
+
+test('分类别名归并：口语分类自动归到标准分类，自定义分类与别名生效', () => {
+  const store = makeStore()
+  try {
+    assert.equal(store.normalizeCategory('expense', '吃饭'), '餐饮')
+    assert.equal(store.normalizeCategory('expense', '外卖'), '餐饮')
+    assert.equal(store.normalizeCategory('expense', '打车'), '交通')
+    assert.equal(store.normalizeCategory('income', '薪水'), '工资')
+    assert.equal(store.normalizeCategory('expense', '自创分类'), '自创分类', '未匹配的原样保留')
+
+    store.addCategory({ name: '学习', kind: 'expense', aliases: ['买书', '网课'] })
+    assert.equal(store.normalizeCategory('expense', '买书'), '学习')
+    store.addCategoryAlias({ name: '餐饮', alias: '食堂' })
+    assert.equal(store.normalizeCategory('expense', '食堂'), '餐饮')
+
+    const rec = store.recordTransaction({
+      kind: 'expense', amountCents: 1500, account: '微信零钱', category: '食堂',
+      idempotencyKey: 'cat-1', occurredOn: '2026-12-08',
+    })
+    assert.equal(rec.transaction.category, '餐饮')
+    // 用别名查也能查到标准分类下的记录
+    assert.equal(store.query({ category: '吃饭' }).count, 1)
+    // 预算设置同样走别名归并
+    const b = store.setBudget({ category: '吃饭', amountCents: 100000 })
+    assert.equal(b.category, '餐饮')
+    assert.throws(() => store.addCategoryAlias({ name: '不存在的分类', alias: 'x' }), CashbookError)
+  } finally {
+    store.close()
+  }
+})
+
+test('条件查询与导出：组合筛选、totals 不受 limit 截断、关键词按字面量匹配、作废记录排除', () => {
+  const store = makeStore()
+  try {
+    store.recordTransaction({ kind: 'expense', amountCents: 1000, account: '微信零钱', category: '餐饮', merchant: 'A 咖啡店', note: '100%纯咖啡', idempotencyKey: 'q-1', occurredOn: '2026-12-01' })
+    store.recordTransaction({ kind: 'expense', amountCents: 2000, account: '微信零钱', category: '交通', merchant: '地铁', idempotencyKey: 'q-2', occurredOn: '2026-12-10' })
+    store.recordTransaction({ kind: 'expense', amountCents: 3000, account: '招行信用卡', category: '餐饮', merchant: 'B 餐厅', idempotencyKey: 'q-3', occurredOn: '2026-12-20' })
+    store.recordTransaction({ kind: 'income', amountCents: 500000, account: '招行储蓄卡', category: '工资', idempotencyKey: 'q-4', occurredOn: '2026-12-15' })
+    store.recordTransaction({ kind: 'transfer', amountCents: 5000, fromAccount: '招行储蓄卡', toAccount: '招行信用卡', idempotencyKey: 'q-5', occurredOn: '2026-12-21' })
+    const voided = store.recordTransaction({ kind: 'expense', amountCents: 9999, account: '微信零钱', category: '餐饮', idempotencyKey: 'q-6', occurredOn: '2026-12-12' })
+    store.setTransactionVoid({ id: voided.transaction.id, voided: true, reason: '测试作废' })
+
+    // 日期范围（半开区间两端都包含）
+    const byDate = store.query({ dateFrom: '2026-12-05', dateTo: '2026-12-15' })
+    assert.deepEqual(byDate.items.map((t) => t.amount_cents).sort((a, b) => a - b), [2000, 500000])
+
+    // 类型 + 分类（写别名“吃饭”自动归并到“餐饮”）
+    const food = store.query({ kind: 'expense', category: '吃饭' })
+    assert.equal(food.count, 2)
+    assert.equal(food.totals.expense_cents, 4000)
+
+    // 账户筛选：转账的转出/转入匹配都算
+    const cc = store.query({ account: '招行信用卡' })
+    assert.equal(cc.count, 2, '信用卡消费 + 还款转账都应命中')
+
+    // 关键词：% 和 _ 按字面量匹配，不能当 SQL 通配符
+    const kw = store.query({ keyword: '100%' })
+    assert.equal(kw.count, 1)
+    assert.equal(store.query({ keyword: '%' }).count, 1, '百分号只匹配含字面 % 的记录')
+    assert.equal(store.query({ keyword: '_' }).count, 0, '下划线不能匹配任意单个字符')
+
+    // limit 只截断明细，totals 统计全部匹配记录
+    const limited = store.query({ kind: 'expense', limit: 1 })
+    assert.equal(limited.count, 1)
+    assert.equal(limited.totals.expense_cents, 6000)
+
+    // 导出数据源：按日期升序、排除已作废、可按日期范围过滤
+    const all = store.exportRows()
+    assert.equal(all.length, 5)
+    assert.ok(all.every((t) => t.voided === false))
+    const dates = all.map((t) => t.occurred_on)
+    assert.deepEqual(dates, [...dates].sort())
+    assert.equal(store.exportRows({ dateFrom: '2026-12-10', dateTo: '2026-12-20' }).length, 3)
+  } finally {
+    store.close()
+  }
 })
