@@ -17,11 +17,13 @@
  *    因为它们在会话回放（replay）时也会运行，如果它们依赖实时状态，回放出来的历史卡片就会变样。
  */
 
-import { writeFileSync, mkdirSync, existsSync } from 'node:fs'
-import { dirname, resolve, isAbsolute } from 'node:path'
+import { writeFileSync, mkdirSync, existsSync, readFileSync, statSync } from 'node:fs'
+import { dirname, resolve, isAbsolute, basename } from 'node:path'
+import { createHash } from 'node:crypto'
 import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
 import { ACCOUNT_TYPES, TX_SOURCES, CashbookStore } from './store.js'
 import { CashbookError, parseYuanToCents, formatCents, localTodayIso } from './money.js'
+import { parseBillBuffer, IMPORT_LIMITS } from './import.js'
 
 /** 构造符合规范的显式 object schema 节点（统一声明 additionalProperties: false，拒绝模型乱塞多余字段）。 */
 function obj(properties, additionalProperties = false) {
@@ -211,7 +213,7 @@ const txOutSpec = obj({
   occurred_on: { type: 'string', required: true },
   merchant: { type: 'string', required: true },
   note: { type: 'string', required: true },
-  // 交易来源：manual=手动记账，reconcile=余额校准（不计入收支统计），recurring=定期规则生成
+  // 交易来源：manual=手动记账，reconcile=余额校准（不计入收支统计），recurring=定期规则生成，import=账单导入
   source: { type: 'string', enum: [...TX_SOURCES], required: true },
   // 是否已作废（作废后不计入余额与统计，但记录保留可恢复）
   voided: { type: 'boolean', required: true },
@@ -251,12 +253,14 @@ const SOURCE_LABELS = {
   manual: '手动记账',
   reconcile: '余额校准',
   recurring: '定期规则',
+  import: '账单导入',
 }
 
 const SOURCE_LABELS_EN = {
   manual: 'manual',
   reconcile: 'balance adjustment',
   recurring: 'recurring rule',
+  import: 'bill import',
 }
 
 // ---------- 审批门禁纯函数（由 index.js 在 tools/pre-execute 中调用） ----------
@@ -282,6 +286,13 @@ export function needsApproval(toolName, args = {}) {
   if (toolName === 'cashbook_category') return args?.action !== 'list'
   // 导出会把完整账单写成磁盘文件，属于数据出口操作，同样要求用户确认路径与范围。
   if (toolName === 'cashbook_export') return true
+  // 账单导入：preview / list 只读（preview 只写暂存表，不碰正式账本）；commit / rollback 必须审批。
+  // 漏传 action 时按写操作处理（宁可多问一次）。
+  if (toolName === 'cashbook_import') {
+    const action = args?.action
+    if (action === 'preview' || action === 'list') return false
+    return true
+  }
   return false
 }
 
@@ -338,6 +349,17 @@ export function buildApprovalPrompt(toolName, args = {}) {
   } else if (toolName === 'cashbook_export') {
     zhText = `肥鱼钱包导出账本：格式 ${String(args.format ?? 'csv').toUpperCase()}，写入文件 ${args.path ?? '?'}（仅包含有效交易，可能含完整商户名与备注）。是否允许写入？`
     enText = `Cashbook export ledger as ${String(args.format ?? 'csv').toUpperCase()} to ${args.path ?? '?'}. Allow writing this file?`
+  } else if (toolName === 'cashbook_import') {
+    const idShort = String(args.batch_id ?? '?').slice(0, 8)
+    if (args.action === 'commit') {
+      const mapPart = args.default_account ? `，未映射的支付方式将落到「${args.default_account}」` : ''
+      const dupPart = args.include_possible_duplicates ? '，并【包含】疑似重复记录' : '，疑似重复记录将跳过'
+      zhText = `肥鱼钱包导入账单：确认把批次 ${idShort}… 的交易写入账本${mapPart}${dupPart}？请先核对预览摘要。`
+      enText = `Cashbook bill import: commit batch ${idShort}... into the ledger${mapPart}${dupPart}?`
+    } else if (args.action === 'rollback') {
+      zhText = `肥鱼钱包导入回滚：把批次 ${idShort}… 导入的交易整批作废（原因：${args.reason ?? '撤销导入批次'}，可逐笔恢复）。是否继续？`
+      enText = `Cashbook import rollback: void all transactions of batch ${idShort}... Reason: ${args.reason ?? 'undo import'}`
+    }
   }
 
   return {
@@ -350,10 +372,10 @@ export function buildApprovalPrompt(toolName, args = {}) {
   }
 }
 
-// ---------- 13 个工具定义 ----------
+// ---------- 14 个工具定义 ----------
 
 /**
- * 根据已打开的 CashbookStore 实例构造 13 个工具定义。
+ * 根据已打开的 CashbookStore 实例构造 14 个工具定义。
  * 注意：每次插件加载调用一次，返回数组；不要跨实例共享定义闭包（闭包捕获了各自的 store 连接）。
  */
 export function buildCashbookTools(store) {
@@ -1225,6 +1247,255 @@ export function buildCashbookTools(store) {
     },
   })
 
+  // ---------- v0.4.0 新增：账单导入 ----------
+
+  /** 导入预览输出 schema（与 store.getImportPreview 返回值一一对应）。 */
+  const importPreviewSpec = obj({
+    batch_id: { type: 'string', required: true },
+    source: { type: 'string', required: true },
+    file_name: { type: 'string', required: true },
+    format: { type: 'string', required: true },
+    encoding: { type: 'string', required: true },
+    status: { type: 'string', required: true },
+    total_rows: { type: 'integer', required: true },
+    skipped_count: { type: 'integer', required: true },
+    ignored_rows: { type: 'integer', required: true },
+    imported_count: { type: 'integer', required: true },
+    new_count: { type: 'integer', required: true },
+    duplicate_count: { type: 'integer', required: true },
+    possible_duplicate_count: { type: 'integer', required: true },
+    date_min: { type: 'string', required: true },
+    date_max: { type: 'string', required: true },
+    income_cents: { type: 'integer', required: true },
+    income_yuan: { type: 'string', required: true },
+    expense_cents: { type: 'integer', required: true },
+    expense_yuan: { type: 'string', required: true },
+    skipped_summary: {
+      type: 'array',
+      required: true,
+      items: obj({
+        reason: { type: 'string', required: true },
+        label: { type: 'string', required: true },
+        count: { type: 'integer', required: true },
+      }),
+    },
+    payment_methods: {
+      type: 'array',
+      required: true,
+      items: obj({
+        payment_method: { type: 'string', required: true },
+        count: { type: 'integer', required: true },
+        new_count: { type: 'integer', required: true },
+        duplicate_count: { type: 'integer', required: true },
+        possible_duplicate_count: { type: 'integer', required: true },
+      }),
+    },
+    categories: {
+      type: 'array',
+      required: true,
+      items: obj({
+        category: { type: 'string', required: true },
+        count: { type: 'integer', required: true },
+      }),
+    },
+    sample: {
+      type: 'array',
+      required: true,
+      items: obj({
+        occurred_on: { type: 'string', required: true },
+        kind: { type: 'string', enum: ['expense', 'income'], required: true },
+        amount_yuan: { type: 'string', required: true },
+        merchant: { type: 'string', required: true },
+        category: { type: 'string', required: true },
+      }),
+    },
+  })
+
+  const importCommitSpec = obj({
+    batch_id: { type: 'string', required: true },
+    imported_count: { type: 'integer', required: true },
+    total_valid_rows: { type: 'integer', required: true },
+    source: { type: 'string', required: true },
+    file_name: { type: 'string', required: true },
+  })
+
+  const importRollbackSpec = obj({
+    batch_id: { type: 'string', required: true },
+    voided_count: { type: 'integer', required: true },
+  })
+
+  const importBatchSpec = obj({
+    id: { type: 'string', required: true },
+    source: { type: 'string', required: true },
+    file_name: { type: 'string', required: true },
+    file_sha256: { type: 'string', required: true },
+    format: { type: 'string', required: true },
+    encoding: { type: 'string', required: true },
+    status: { type: 'string', required: true },
+    total_rows: { type: 'integer', required: true },
+    skipped_count: { type: 'integer', required: true },
+    imported_count: { type: 'integer', required: true },
+    date_min: { type: 'string', required: true },
+    date_max: { type: 'string', required: true },
+    income_cents: { type: 'integer', required: true },
+    expense_cents: { type: 'integer', required: true },
+    created_at: { type: 'string', required: true },
+    committed_at: { type: 'string', required: true },
+    rolled_back_at: { type: 'string', required: true },
+  })
+
+  const importTool = defineTool({
+    name: 'cashbook_import',
+    description: [
+      '肥鱼钱包：导入用户从微信 / 支付宝 / 手机银行导出的账单文件（CSV 或解压后的 XLSX）。',
+      '流程：先 action="preview"（只读，解析文件并生成预览摘要，不写正式账本）→ 与用户确认账户映射 → action="commit"（写操作，需用户审批，把可导入的交易写入账本）→ 如需撤销用 action="rollback" 整批作废。',
+      'preview 会自动识别微信账单（11 列表头）与支付宝账单（16 列表头）；其他银行 CSV 需要 source="generic" 并提供 column_map（至少 date 与 amount 两列的表头名）。',
+      '去重规则：微信交易单号 / 支付宝交易号 / 流水号（external_id）重复的直接跳过；与已有记录同日±1、同额、同商户的标记为“疑似重复”，默认跳过（commit 时可用 include_possible_duplicates=true 包含）。',
+      '“不计收支”（余额宝转入转出、信用卡还款、提现）与“交易关闭/失败”的行不会导入。',
+      'commit 前必须先和用户确认支付方式→账户的映射（account_map）或提供 default_account；模型不得替用户决定资金归属账户。',
+    ].join('\n'),
+    parameters: {
+      action: { type: 'string', enum: ['preview', 'commit', 'list', 'rollback'], required: true, description: 'preview 解析预览；commit 确认入账（需审批）；list 查看导入历史；rollback 整批作废（需审批）' },
+      file_path: optStr('仅 preview：账单文件绝对路径（.csv / .xlsx；微信的 zip 需用户先输入解压码解压）'),
+      source: optStr('仅 preview：来源。默认 auto 自动识别；wechat / alipay 指定来源；generic 为其他银行 CSV（必须同时提供 column_map）', { enum: ['auto', 'wechat', 'alipay', 'generic'] }),
+      column_map: {
+        type: 'object',
+        properties: {
+          date: optStr('日期列的表头名'),
+          amount: optStr('金额列的表头名'),
+          direction: optStr('收支方向列的表头名（可选；没有该列时按金额正负判断：负数=支出）'),
+          merchant: optStr('交易对方/商户列的表头名（可选）'),
+          note: optStr('备注/摘要列的表头名（可选）'),
+          external_id: optStr('流水号/单号列的表头名（可选，强烈建议提供，用于跨文件去重）'),
+          account: optStr('账户/支付方式列的表头名（可选，用于账户映射）'),
+          category: optStr('分类列的表头名（可选）'),
+        },
+        additionalProperties: false,
+        description: '仅 preview 且 source="generic"：角色→列名映射，date 与 amount 必填',
+      },
+      account_map: { type: 'object', additionalProperties: true, description: '仅 commit：支付方式→账户名映射（键=账单支付方式原文，值=账本账户名），如 {"零钱":"微信零钱","招商银行(1234)":"招行储蓄卡"}' },
+      default_account: optStr('仅 commit：未映射支付方式的兜底账户名'),
+      include_possible_duplicates: optBool('仅 commit：是否导入“疑似重复”记录，默认 false（跳过）'),
+      batch_id: optStr('commit / rollback：批次 id（preview 返回的 batch_id）'),
+      reason: optStr('仅 rollback：回滚原因（默认“撤销导入批次”）'),
+      limit: optInt('仅 list：返回最近多少条批次，1~20，默认 10'),
+    },
+    output: {
+      schema: obj({
+        action: { type: 'string', required: true },
+        batch_id: { type: 'string' },
+        preview: importPreviewSpec,
+        committed: importCommitSpec,
+        rolled_back: importRollbackSpec,
+        batches: { type: 'array', required: true, items: importBatchSpec },
+      }),
+      render: (_args, value) => {
+        if (value.preview) {
+          const p = value.preview
+          const lines = [
+            `已解析「${p.file_name}」（${p.source} · ${p.format.toUpperCase()} · ${p.encoding}）：`,
+            `- 数据行 ${p.total_rows}：可导入 ${p.new_count} 笔；单号重复 ${p.duplicate_count} 笔（跳过）；疑似重复 ${p.possible_duplicate_count} 笔（默认跳过）；解析跳过 ${p.skipped_count} 笔；忽略说明行 ${p.ignored_rows} 行`,
+            `- 日期范围 ${p.date_min} ~ ${p.date_max}；收入 ¥${p.income_yuan}、支出 ¥${p.expense_yuan}（可导入部分合计）`,
+          ]
+          if (p.payment_methods.length > 0) {
+            lines.push('支付方式分布（commit 前需与用户确认账户映射）：')
+            for (const pm of p.payment_methods.slice(0, 12)) {
+              lines.push(`- ${pm.payment_method}：${pm.count} 笔（可导入 ${pm.new_count}，重复 ${pm.duplicate_count + pm.possible_duplicate_count}）`)
+            }
+            if (p.payment_methods.length > 12) lines.push(`- … 共 ${p.payment_methods.length} 种支付方式`)
+          }
+          if (p.categories.length > 0) {
+            lines.push(`初步分类：${p.categories.slice(0, 10).map((c) => `${c.category} ${c.count} 笔`).join('、')}${p.categories.length > 10 ? ' 等' : ''}`)
+          }
+          for (const s of p.skipped_summary) lines.push(`跳过：${s.label} ${s.count} 笔`)
+          lines.push(`下一步：与用户确认账户映射后调用 action="commit"（batch_id="${p.batch_id}"）入账，需要用户审批。`)
+          return [{ type: 'text', text: lines.join('\n') }]
+        }
+        if (value.committed) {
+          return [{
+            type: 'text',
+            text: `已导入 ${value.committed.imported_count} 笔交易（批次 ${value.committed.batch_id.slice(0, 8)}…，来源 ${value.committed.source}）。如需撤销，可调用 action="rollback"（batch_id="${value.committed.batch_id}"）整批作废。`,
+          }]
+        }
+        if (value.rolled_back) {
+          return [{
+            type: 'text',
+            text: `已整批作废 ${value.rolled_back.voided_count} 笔导入交易（批次 ${value.rolled_back.batch_id.slice(0, 8)}…）。作废记录保留在账本中，可用 cashbook_edit_record 的 restore 逐笔恢复。`,
+          }]
+        }
+        if (value.batches.length === 0) {
+          return [{ type: 'text', text: '还没有导入批次。让用户提供从微信/支付宝/银行导出的账单文件，用 action="preview" 开始导入。' }]
+        }
+        const lines = value.batches.map((b) => `- ${b.id} · ${b.status} · ${b.file_name}（${b.source}）· 导入 ${b.imported_count}/${b.total_rows} 笔 · ${b.date_min}~${b.date_max} · 收 ¥${formatCents(b.income_cents)} 支 ¥${formatCents(b.expense_cents)}`)
+        return [{ type: 'text', text: `最近导入批次（rollback 需要 batch_id）：\n${lines.join('\n')}` }]
+      },
+    },
+    presentCall(args) {
+      const label = { preview: '解析账单', commit: '确认导入', list: '导入历史', rollback: '回滚导入批次' }[args.action] ?? '导入'
+      const target = args.file_path ? String(args.file_path) : args.batch_id ? `${String(args.batch_id).slice(0, 8)}…` : ''
+      return { card: 'generic', title: `肥鱼钱包：${label}${target ? ` ${target}` : ''}` }
+    },
+    async execute(args) {
+      if (args.action === 'list') {
+        const limit = args.limit ?? 10
+        if (!Number.isInteger(limit) || limit < 1 || limit > 20) {
+          throw new ToolArgsError(['limit 必须是 1~20 之间的整数'])
+        }
+        return { action: 'list', batches: await callCore(() => store.listImportBatches({ limit })) }
+      }
+      if (args.action === 'rollback') {
+        if (args.batch_id === undefined) throw new ToolArgsError(['action 为 "rollback" 时必须提供 batch_id'])
+        const res = await callCore(() => store.rollbackImport({ batchId: args.batch_id, reason: args.reason }))
+        return { action: 'rollback', batch_id: res.batch_id, rolled_back: res, batches: [] }
+      }
+      if (args.action === 'commit') {
+        if (args.batch_id === undefined) throw new ToolArgsError(['action 为 "commit" 时必须提供 batch_id（先用 preview 生成）'])
+        const res = await callCore(() => store.commitImport({
+          batchId: args.batch_id,
+          accountMap: args.account_map,
+          defaultAccount: args.default_account,
+          includePossibleDuplicates: args.include_possible_duplicates === true,
+        }))
+        return { action: 'commit', batch_id: res.batch_id, committed: res, batches: [] }
+      }
+      // preview
+      if (args.file_path === undefined) {
+        throw new ToolArgsError(['action 为 "preview" 时必须提供 file_path（账单文件的绝对路径）'])
+      }
+      if (!isAbsolute(args.file_path)) {
+        throw new ToolArgsError([`file_path 必须是绝对路径，收到 "${args.file_path}"。请向用户确认文件位置后传入完整绝对路径。`])
+      }
+      const target = resolve(args.file_path)
+      if (!existsSync(target)) throw new ToolArgsError([`找不到账单文件：${target}`])
+      const stat = statSync(target)
+      if (!stat.isFile()) throw new ToolArgsError([`该路径不是文件：${target}`])
+      if (stat.size > IMPORT_LIMITS.maxFileBytes) {
+        throw new ToolArgsError([`账单文件超过大小上限（${Math.round(IMPORT_LIMITS.maxFileBytes / 1024 / 1024)} MB），请按月分批导出`])
+      }
+      const buffer = readFileSync(target)
+      const fileSha256 = createHash('sha256').update(buffer).digest('hex')
+      const parsed = await callCore(() => parseBillBuffer(buffer, {
+        fileName: basename(target),
+        source: args.source ?? 'auto',
+        columnMap: args.column_map,
+        fileSha256,
+      }))
+      if (parsed.rows.length === 0) {
+        const reasons = parsed.skipped_summary.map((s) => `${s.label} ${s.count} 笔`).join('；') || '无'
+        throw new ToolArgsError([`账单中没有可导入的交易记录（共 ${parsed.total_rows} 行数据，全部被跳过：${reasons}）。请确认导出的是完整账单明细文件。`])
+      }
+      const preview = await callCore(() => store.stageImport({
+        source: parsed.source,
+        fileName: basename(target),
+        fileSha256,
+        format: parsed.format,
+        encoding: parsed.encoding,
+        parsed,
+      }))
+      return { action: 'preview', batch_id: preview.batch_id, preview, batches: [] }
+    },
+  })
+
   return [
     accountsTool,
     manageAccountTool,
@@ -1239,6 +1510,7 @@ export function buildCashbookTools(store) {
     categoryTool,
     queryTool,
     exportTool,
+    importTool,
   ]
 }
 
@@ -1257,4 +1529,5 @@ export const CASHBOOK_TOOL_NAMES = [
   'cashbook_category',
   'cashbook_query',
   'cashbook_export',
+  'cashbook_import',
 ]

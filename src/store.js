@@ -48,7 +48,7 @@ import {
 
 export const ACCOUNT_TYPES = ['cash', 'bank', 'credit', 'other']
 export const TX_KINDS = ['expense', 'income', 'transfer']
-export const TX_SOURCES = ['manual', 'reconcile', 'recurring']
+export const TX_SOURCES = ['manual', 'reconcile', 'recurring', 'import']
 
 /** 内置分类（第一版常用集合）。aliases 用于把口语化说法归并到标准分类，避免报表碎片化。 */
 export const BUILTIN_CATEGORIES = [
@@ -70,6 +70,92 @@ export const BUILTIN_CATEGORIES = [
   { name: '理财收益', kind: 'income', aliases: ['利息', '基金收益', '股票分红', '分红'] },
   { name: '红包', kind: 'income', aliases: ['压岁钱', '红包收入'] },
   { name: '其他收入', kind: 'income', aliases: [] },
+]
+
+/**
+ * 内置“商户关键词 → 分类”规则（账单导入时兜底归类用，优先级低于用户学习出的 merchant_rules）。
+ * 关键词匹配是“包含即命中”，规则按 kind 分组；列表保持精简，避免误伤（如“美团优选”会被归到餐饮，
+ * 用户改一次分类后 learned 规则会覆盖它）。
+ */
+export const BUILTIN_MERCHANT_KEYWORDS = [
+  { kind: 'expense', keyword: '美团', category: '餐饮' },
+  { kind: 'expense', keyword: '饿了么', category: '餐饮' },
+  { kind: 'expense', keyword: '星巴克', category: '餐饮' },
+  { kind: 'expense', keyword: '瑞幸', category: '餐饮' },
+  { kind: 'expense', keyword: '肯德基', category: '餐饮' },
+  { kind: 'expense', keyword: '麦当劳', category: '餐饮' },
+  { kind: 'expense', keyword: '海底捞', category: '餐饮' },
+  { kind: 'expense', keyword: '奶茶', category: '餐饮' },
+  { kind: 'expense', keyword: '咖啡', category: '餐饮' },
+  { kind: 'expense', keyword: '餐厅', category: '餐饮' },
+  { kind: 'expense', keyword: '饭店', category: '餐饮' },
+  { kind: 'expense', keyword: '面馆', category: '餐饮' },
+  { kind: 'expense', keyword: '滴滴', category: '交通' },
+  { kind: 'expense', keyword: '高德', category: '交通' },
+  { kind: 'expense', keyword: '曹操出行', category: '交通' },
+  { kind: 'expense', keyword: '地铁', category: '交通' },
+  { kind: 'expense', keyword: '公交', category: '交通' },
+  { kind: 'expense', keyword: '12306', category: '交通' },
+  { kind: 'expense', keyword: '航空', category: '交通' },
+  { kind: 'expense', keyword: '加油', category: '交通' },
+  { kind: 'expense', keyword: '中石化', category: '交通' },
+  { kind: 'expense', keyword: '中石油', category: '交通' },
+  { kind: 'expense', keyword: '停车', category: '交通' },
+  { kind: 'expense', keyword: '高速', category: '交通' },
+  { kind: 'expense', keyword: '淘宝', category: '购物' },
+  { kind: 'expense', keyword: '天猫', category: '购物' },
+  { kind: 'expense', keyword: '京东', category: '购物' },
+  { kind: 'expense', keyword: '拼多多', category: '购物' },
+  { kind: 'expense', keyword: '唯品会', category: '购物' },
+  { kind: 'expense', keyword: '盒马', category: '购物' },
+  { kind: 'expense', keyword: '永辉', category: '购物' },
+  { kind: 'expense', keyword: '沃尔玛', category: '购物' },
+  { kind: 'expense', keyword: '山姆', category: '购物' },
+  { kind: 'expense', keyword: '超市', category: '购物' },
+  { kind: 'expense', keyword: '房租', category: '居住' },
+  { kind: 'expense', keyword: '物业', category: '居住' },
+  { kind: 'expense', keyword: '国家电网', category: '居住' },
+  { kind: 'expense', keyword: '燃气', category: '居住' },
+  { kind: 'expense', keyword: '自来水', category: '居住' },
+  { kind: 'expense', keyword: '中国移动', category: '通讯' },
+  { kind: 'expense', keyword: '中国联通', category: '通讯' },
+  { kind: 'expense', keyword: '中国电信', category: '通讯' },
+  { kind: 'expense', keyword: '话费', category: '通讯' },
+  { kind: 'expense', keyword: '腾讯视频', category: '娱乐' },
+  { kind: 'expense', keyword: '爱奇艺', category: '娱乐' },
+  { kind: 'expense', keyword: '优酷', category: '娱乐' },
+  { kind: 'expense', keyword: '哔哩哔哩', category: '娱乐' },
+  { kind: 'expense', keyword: '网易云音乐', category: '娱乐' },
+  { kind: 'expense', keyword: 'QQ音乐', category: '娱乐' },
+  { kind: 'expense', keyword: 'Steam', category: '娱乐' },
+  { kind: 'expense', keyword: '电影', category: '娱乐' },
+  { kind: 'expense', keyword: '猫眼', category: '娱乐' },
+  { kind: 'expense', keyword: '淘票票', category: '娱乐' },
+  { kind: 'expense', keyword: '医院', category: '医疗' },
+  { kind: 'expense', keyword: '药房', category: '医疗' },
+  { kind: 'expense', keyword: '药店', category: '医疗' },
+  { kind: 'expense', keyword: '诊所', category: '医疗' },
+  { kind: 'expense', keyword: '体检', category: '医疗' },
+  { kind: 'expense', keyword: '书店', category: '教育' },
+  { kind: 'expense', keyword: '当当', category: '教育' },
+  { kind: 'expense', keyword: '学而思', category: '教育' },
+  { kind: 'expense', keyword: '得到', category: '教育' },
+  { kind: 'expense', keyword: '携程', category: '旅行' },
+  { kind: 'expense', keyword: '去哪儿', category: '旅行' },
+  { kind: 'expense', keyword: '飞猪', category: '旅行' },
+  { kind: 'expense', keyword: '同程', category: '旅行' },
+  { kind: 'expense', keyword: '华住', category: '旅行' },
+  { kind: 'expense', keyword: '如家', category: '旅行' },
+  { kind: 'expense', keyword: '汉庭', category: '旅行' },
+  { kind: 'expense', keyword: '亚朵', category: '旅行' },
+  { kind: 'expense', keyword: '宠物', category: '宠物' },
+  { kind: 'expense', keyword: '猫粮', category: '宠物' },
+  { kind: 'expense', keyword: '狗粮', category: '宠物' },
+  { kind: 'income', keyword: '工资', category: '工资' },
+  { kind: 'income', keyword: '薪资', category: '工资' },
+  { kind: 'income', keyword: '奖金', category: '奖金' },
+  { kind: 'income', keyword: '利息', category: '理财收益' },
+  { kind: 'income', keyword: '退款', category: '其他收入' },
 ]
 
 /** 建表 DDL。STRICT 表强制列类型检查（防止字符串被塞进 INTEGER 列）。 */
@@ -102,7 +188,9 @@ CREATE TABLE IF NOT EXISTS transactions (
   voided_at TEXT,
   void_reason TEXT,
   updated_at TEXT,
-  source TEXT NOT NULL DEFAULT 'manual'
+  source TEXT NOT NULL DEFAULT 'manual',
+  external_id TEXT,
+  import_batch_id TEXT
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_tx_occurred_kind ON transactions(occurred_on, kind);
@@ -143,6 +231,57 @@ CREATE TABLE IF NOT EXISTS recurring_rules (
   active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
   last_generated_month TEXT,
   created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+) STRICT;
+
+-- 账单导入（v0.4.0）：批次表记录每次导入的元信息与统计，暂存表存放“待确认”的解析结果。
+-- 设计要点：preview 只写这两张表，绝不写 transactions；commit 才在同一事务里把暂存行转成正式交易；
+-- rollback 按批次整批作废（保留审计痕迹）。原始账单文件不落盘，只存 SHA-256 指纹。
+CREATE TABLE IF NOT EXISTS import_batches (
+  id TEXT PRIMARY KEY,
+  source TEXT NOT NULL,
+  file_name TEXT NOT NULL,
+  file_sha256 TEXT NOT NULL,
+  format TEXT NOT NULL DEFAULT '',
+  encoding TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL CHECK (status IN ('staged', 'committed', 'rolled_back')),
+  total_rows INTEGER NOT NULL DEFAULT 0,
+  skipped_count INTEGER NOT NULL DEFAULT 0,
+  ignored_rows INTEGER NOT NULL DEFAULT 0,
+  imported_count INTEGER NOT NULL DEFAULT 0,
+  date_min TEXT,
+  date_max TEXT,
+  income_cents INTEGER NOT NULL DEFAULT 0,
+  expense_cents INTEGER NOT NULL DEFAULT 0,
+  summary_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  committed_at TEXT,
+  rolled_back_at TEXT
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS import_staging (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  batch_id TEXT NOT NULL REFERENCES import_batches(id),
+  row_no INTEGER NOT NULL,
+  occurred_on TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('expense', 'income')),
+  amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+  merchant TEXT,
+  note TEXT,
+  external_id TEXT,
+  payment_method TEXT,
+  category_hint TEXT,
+  dedupe_status TEXT NOT NULL DEFAULT 'new' CHECK (dedupe_status IN ('new', 'duplicate_external', 'possible_duplicate')),
+  import_status TEXT NOT NULL DEFAULT 'pending' CHECK (import_status IN ('pending', 'imported', 'skipped')),
+  tx_id TEXT
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_import_staging_batch ON import_staging(batch_id);
+
+-- 商户→分类 规则：用户在修改交易分类时自动学习（source='learned'），导入时优先按规则归类。
+CREATE TABLE IF NOT EXISTS merchant_rules (
+  pattern TEXT PRIMARY KEY,
+  category TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'learned',
   updated_at TEXT NOT NULL
 ) STRICT;
 `
@@ -251,8 +390,13 @@ export class CashbookStore {
     addCol('void_reason', 'TEXT')
     addCol('updated_at', 'TEXT')
     addCol("source", "TEXT NOT NULL DEFAULT 'manual'")
+    // v0.4.0 账单导入：外部单号（微信交易单号 / 支付宝交易号 / 银行流水号）与所属批次。
+    addCol('external_id', 'TEXT')
+    addCol('import_batch_id', 'TEXT')
     // 依赖 voided_at 列的索引必须在补列之后创建（新库旧库此时都已有该列）。
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_tx_voided ON transactions(voided_at)')
+    // 外部单号唯一索引（部分索引：只约束已填 external_id 的行）——同一笔账单无论重复导入多少次都只入账一次。
+    this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_tx_external ON transactions(source, external_id) WHERE external_id IS NOT NULL')
     // 内置分类只补缺失项（INSERT OR IGNORE），用户自定义的分类与别名不会被覆盖。
     const ins = this.db.prepare(
       'INSERT OR IGNORE INTO categories (name, kind, aliases, is_builtin, sort_order) VALUES (?, ?, ?, 1, ?)',
@@ -635,6 +779,15 @@ export class CashbookStore {
           account_id = ?, from_account_id = ?, to_account_id = ?, updated_at = ?
         WHERE id = ?
       `).run(amountCents, category, merchant, note, occurredOn, accountId, fromAccountId, toAccountId, new Date().toISOString(), row.id)
+      // 分类学习：用户明确修改了分类、且交易带商户名（非转账）时，记住“商户 → 分类”规则。
+      // 账单导入时优先套用 learned 规则，让同一商户的下一次导入自动归到用户习惯的分类。
+      if (patch.category !== undefined && merchant && row.kind !== 'transfer') {
+        this.db.prepare(`
+          INSERT INTO merchant_rules (pattern, category, source, updated_at)
+          VALUES (?, ?, 'learned', ?)
+          ON CONFLICT(pattern) DO UPDATE SET category = excluded.category, updated_at = excluded.updated_at
+        `).run(merchant, category, new Date().toISOString())
+      }
       const updated = this.db.prepare('SELECT * FROM transactions WHERE id = ?').get(row.id)
       return { transaction: this.#mapTx(updated), balancesAfter: this.#involvedBalances(updated) }
     })
@@ -907,6 +1060,387 @@ export class CashbookStore {
     if (dateTo !== undefined) { parseIsoDate(dateTo); where.push('occurred_on <= ?'); params.push(dateTo) }
     const rows = this.db.prepare(`SELECT * FROM transactions WHERE ${where.join(' AND ')} ORDER BY occurred_on ASC, rowid ASC`).all(...params)
     return rows.map((r) => this.#mapTx(r))
+  }
+
+  // ---------- 账单导入 ----------
+
+  /**
+   * 给导入行归类（不写库的纯查询）：
+   * 1) 用户学习出的 merchant_rules（先精确匹配、再包含匹配，长模式优先）；
+   * 2) 内置商户关键词规则（BUILTIN_MERCHANT_KEYWORDS）；
+   * 3) 账单自带的分类提示（如支付宝“交易分类”列）；
+   * 4) 兜底：支出“未分类”、收入“其他收入”。
+   */
+  #classifyImportCategory(kind, merchant, hint) {
+    const text = String(merchant ?? '').trim()
+    if (text) {
+      const rules = this.db.prepare('SELECT pattern, category FROM merchant_rules ORDER BY length(pattern) DESC').all()
+      const lower = text.toLowerCase()
+      for (const exact of [true, false]) {
+        for (const rule of rules) {
+          const hit = exact ? text === rule.pattern : lower.includes(rule.pattern.toLowerCase())
+          if (hit) return this.normalizeCategory(kind, rule.category)
+        }
+      }
+      for (const k of BUILTIN_MERCHANT_KEYWORDS) {
+        if (k.kind === kind && (text.includes(k.keyword) || lower.includes(k.keyword.toLowerCase()))) {
+          return k.category
+        }
+      }
+    }
+    if (hint) return this.normalizeCategory(kind, hint)
+    return kind === 'expense' ? '未分类' : '其他收入'
+  }
+
+  /** 商户名打码（预览样例用）：保留首尾各一个字符，中间用 *** 代替。 */
+  #maskMerchant(merchant) {
+    const chars = Array.from(String(merchant ?? ''))
+    if (chars.length === 0) return ''
+    if (chars.length === 1) return '*'
+    if (chars.length === 2) return `${chars[0]}*`
+    return `${chars[0]}***${chars[chars.length - 1]}`
+  }
+
+  #getBatch(batchId) {
+    const text = requireText(batchId, '批次 id batchId', 64)
+    return this.db.prepare('SELECT * FROM import_batches WHERE id = ?').get(text)
+  }
+
+  /**
+   * 暂存一次账单导入（preview 阶段）。
+   * 只写 import_batches / import_staging 两张表，【绝不】写 transactions——
+   * 正式入账必须等用户在 commit 阶段（带宿主审批）确认。
+   *
+   * @param {{
+   *   source: 'wechat'|'alipay'|'generic',
+   *   fileName: string,
+   *   fileSha256: string,
+   *   format: string,
+   *   encoding: string,
+   *   parsed: object,
+   * }} input parsed 是 import.js parseBillBuffer() 的返回值
+   */
+  stageImport({ source, fileName, fileSha256, format, encoding, parsed }) {
+    if (!['wechat', 'alipay', 'generic'].includes(source)) {
+      throw new CashbookError('IMPORT_PARAM', `导入来源 source 必须是 wechat / alipay / generic，收到 "${String(source)}"`)
+    }
+    if (!Array.isArray(parsed?.rows) || !Array.isArray(parsed?.skipped)) {
+      throw new CashbookError('IMPORT_PARAM', 'parsed 参数必须是 parseBillBuffer 的返回值（含 rows 与 skipped 数组）')
+    }
+    const hash = requireText(fileSha256, '文件指纹 fileSha256', 128)
+    return this.#tx(() => {
+      // 逐行判断去重状态：
+      // - duplicate_external：外部单号（微信交易单号/支付宝交易号/流水号）在本账本已存在 -> 一定跳过；
+      // - possible_duplicate：同日(±1)、同额、同商户 的已有记录 -> 疑似重复，默认跳过、可显式包含；
+      // - new：全新记录。
+      // 注意：所有导入交易在 transactions 表里的 source 都是 'import'（批次来源记录在 import_batches.source），
+      // 所以查外部单号必须按 source = 'import' 查，不能拿批次来源（wechat/alipay）去匹配。
+      const externalStmt = this.db.prepare("SELECT 1 FROM transactions WHERE source = 'import' AND external_id = ? LIMIT 1")
+      const seenExternal = new Set()
+      const dateCandidates = new Map()
+      const candidateFor = (iso) => {
+        if (!dateCandidates.has(iso)) {
+          const list = this.db.prepare(
+            `SELECT kind, amount_cents, merchant FROM transactions WHERE ${ACTIVE} AND source != 'reconcile' AND occurred_on = ?`,
+          ).all(iso)
+          dateCandidates.set(iso, list)
+        }
+        return dateCandidates.get(iso)
+      }
+      const isPossibleDuplicate = (row) => {
+        const merchant = String(row.merchant ?? '').trim()
+        if (!merchant) return false // 没有商户名不做疑似重复判断，避免同日同额的合法多笔被误杀
+        for (const iso of [shiftIsoDate(row.occurred_on, -1), row.occurred_on, shiftIsoDate(row.occurred_on, 1)]) {
+          for (const c of candidateFor(iso)) {
+            if (c.kind !== row.kind || c.amount_cents !== row.amount_cents) continue
+            const m = String(c.merchant ?? '').trim()
+            if (!m) continue
+            const same = m === merchant || (merchant.length >= 2 && (m.includes(merchant) || merchant.includes(m)))
+            if (same) return true
+          }
+        }
+        return false
+      }
+
+      const batchId = randomUUID()
+      const now = new Date().toISOString()
+      let incomeCents = 0
+      let expenseCents = 0
+      // 必须先插入批次行：import_staging.batch_id 有 REFERENCES import_batches(id) 外键，
+      // 且连接开启了 PRAGMA foreign_keys = ON，先插暂存行会直接报 FOREIGN KEY constraint failed。
+      this.db.prepare(`
+        INSERT INTO import_batches
+          (id, source, file_name, file_sha256, format, encoding, status, total_rows, skipped_count,
+           ignored_rows, date_min, date_max, income_cents, expense_cents, summary_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, 'staged', ?, ?, ?, ?, ?, 0, 0, '{}', ?)
+      `).run(
+        batchId, source, requireText(fileName || '未命名账单', '文件名', 200), hash,
+        format ?? '', encoding ?? '',
+        parsed.rows.length + parsed.skipped.length, parsed.skipped.length, parsed.ignored_rows ?? 0,
+        parsed.date_min ?? null, parsed.date_max ?? null, now,
+      )
+      const pmAgg = new Map()
+      const catAgg = new Map()
+      const insertStaging = this.db.prepare(`
+        INSERT INTO import_staging
+          (batch_id, row_no, occurred_on, kind, amount_cents, merchant, note, external_id, payment_method, category_hint, dedupe_status)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      for (const row of parsed.rows) {
+        if (!TX_KINDS.includes(row.kind) || !Number.isInteger(row.amount_cents) || row.amount_cents <= 0) {
+          throw new CashbookError('IMPORT_PARAM', `导入行数据不合法（row_no=${row.row_no}）：kind/amount_cents 无效`)
+        }
+        let dedupe = 'new'
+        if (row.external_id && (seenExternal.has(row.external_id) || externalStmt.get(row.external_id))) {
+          dedupe = 'duplicate_external'
+        } else if (isPossibleDuplicate(row)) {
+          dedupe = 'possible_duplicate'
+        }
+        if (row.external_id) seenExternal.add(row.external_id)
+        if (dedupe === 'new') {
+          if (row.kind === 'income') incomeCents += row.amount_cents
+          else expenseCents += row.amount_cents
+          const category = this.#classifyImportCategory(row.kind, row.merchant, row.category_hint)
+          catAgg.set(category, (catAgg.get(category) ?? 0) + 1)
+        }
+        const pm = row.payment_method || '（未提供支付方式）'
+        const pmEntry = pmAgg.get(pm) ?? { payment_method: pm, count: 0, new_count: 0, duplicate_count: 0, possible_duplicate_count: 0 }
+        pmEntry.count += 1
+        if (dedupe === 'new') pmEntry.new_count += 1
+        else if (dedupe === 'duplicate_external') pmEntry.duplicate_count += 1
+        else pmEntry.possible_duplicate_count += 1
+        pmAgg.set(pm, pmEntry)
+        insertStaging.run(
+          batchId, row.row_no, row.occurred_on, row.kind, row.amount_cents,
+          row.merchant ?? '', row.note ?? '', row.external_id ?? null,
+          row.payment_method ?? '', row.category_hint ?? '', dedupe,
+        )
+      }
+      const summary = {
+        skipped_summary: parsed.skipped_summary ?? [],
+        payment_methods: [...pmAgg.values()].sort((a, b) => b.count - a.count),
+        categories: [...catAgg.entries()]
+          .map(([category, count]) => ({ category, count }))
+          .sort((a, b) => b.count - a.count),
+      }
+      this.db.prepare(`
+        UPDATE import_batches SET income_cents = ?, expense_cents = ?, summary_json = ? WHERE id = ?
+      `).run(incomeCents, expenseCents, JSON.stringify(summary), batchId)
+      return this.getImportPreview(batchId)
+    })
+  }
+
+  /** 读取一次导入的预览信息（批次统计 + 支付方式分布 + 分类分布 + 3 条脱敏样例）。 */
+  getImportPreview(batchId) {
+    const batch = this.#getBatch(batchId)
+    if (!batch) throw new CashbookError('IMPORT_BATCH_NOT_FOUND', `找不到导入批次 "${String(batchId)}"`)
+    const staging = this.db.prepare('SELECT * FROM import_staging WHERE batch_id = ? ORDER BY row_no').all(batch.id)
+    const pmAgg = new Map()
+    const catAgg = new Map()
+    let newCount = 0
+    let duplicateCount = 0
+    let possibleCount = 0
+    for (const s of staging) {
+      const pm = s.payment_method || '（未提供支付方式）'
+      const entry = pmAgg.get(pm) ?? { payment_method: pm, count: 0, new_count: 0, duplicate_count: 0, possible_duplicate_count: 0 }
+      entry.count += 1
+      if (s.dedupe_status === 'new') {
+        entry.new_count += 1
+        newCount += 1
+        const category = this.#classifyImportCategory(s.kind, s.merchant, s.category_hint)
+        catAgg.set(category, (catAgg.get(category) ?? 0) + 1)
+      } else if (s.dedupe_status === 'duplicate_external') {
+        entry.duplicate_count += 1
+        duplicateCount += 1
+      } else {
+        entry.possible_duplicate_count += 1
+        possibleCount += 1
+      }
+      pmAgg.set(pm, entry)
+    }
+    let summaryExtra = {}
+    try { summaryExtra = JSON.parse(batch.summary_json ?? '{}') } catch { summaryExtra = {} }
+    return {
+      batch_id: batch.id,
+      source: batch.source,
+      file_name: batch.file_name,
+      format: batch.format,
+      encoding: batch.encoding,
+      status: batch.status,
+      total_rows: batch.total_rows,
+      skipped_count: batch.skipped_count,
+      ignored_rows: batch.ignored_rows,
+      imported_count: batch.imported_count,
+      new_count: newCount,
+      duplicate_count: duplicateCount,
+      possible_duplicate_count: possibleCount,
+      date_min: batch.date_min ?? '',
+      date_max: batch.date_max ?? '',
+      income_cents: batch.income_cents,
+      income_yuan: formatCents(batch.income_cents),
+      expense_cents: batch.expense_cents,
+      expense_yuan: formatCents(batch.expense_cents),
+      skipped_summary: summaryExtra.skipped_summary ?? [],
+      payment_methods: [...pmAgg.values()].sort((a, b) => b.count - a.count),
+      categories: [...catAgg.entries()]
+        .map(([category, count]) => ({ category, count }))
+        .sort((a, b) => b.count - a.count),
+      sample: staging.slice(0, 3).map((s) => ({
+        occurred_on: s.occurred_on,
+        kind: s.kind,
+        amount_yuan: formatCents(s.amount_cents),
+        merchant: this.#maskMerchant(s.merchant),
+        category: this.#classifyImportCategory(s.kind, s.merchant, s.category_hint),
+      })),
+    }
+  }
+
+  /**
+   * 提交导入（commit 阶段）：把暂存行在【单个事务】里写成正式交易。
+   * 账户解析顺序：支付方式精确映射(account_map) → 大小写不敏感映射 → 恰好等于某个账户名 → default_account。
+   * 任何待导入行无法解析账户时整批拒绝（先校验后写入，不会写一半）。
+   * @param {{ batchId: string, accountMap?: Record<string,string>, defaultAccount?: string, includePossibleDuplicates?: boolean }} input
+   */
+  commitImport({ batchId, accountMap = {}, defaultAccount, includePossibleDuplicates = false }) {
+    return this.#tx(() => {
+      const batch = this.#getBatch(batchId)
+      if (!batch) throw new CashbookError('IMPORT_BATCH_NOT_FOUND', `找不到导入批次 "${String(batchId)}"`)
+      if (batch.status !== 'staged') {
+        throw new CashbookError('IMPORT_BATCH_STATUS', `批次状态为 "${batch.status}"，只有 staged 状态可以提交导入`)
+      }
+      const staging = this.db.prepare('SELECT * FROM import_staging WHERE batch_id = ? ORDER BY row_no').all(batch.id)
+      const mapLower = new Map(
+        Object.entries(accountMap && typeof accountMap === 'object' ? accountMap : {})
+          .filter(([k, v]) => typeof k === 'string' && typeof v === 'string' && v.trim() !== '')
+          .map(([k, v]) => [k.toLowerCase(), v]),
+      )
+      const accountNames = this.db.prepare('SELECT name FROM accounts').all().map((a) => a.name)
+      const resolveAccountName = (row) => {
+        const pm = String(row.payment_method ?? '').trim()
+        if (pm && pm !== '（未提供支付方式）') {
+          if (Object.prototype.hasOwnProperty.call(accountMap ?? {}, pm)) return accountMap[pm]
+          const viaLower = mapLower.get(pm.toLowerCase())
+          if (viaLower) return viaLower
+          if (accountNames.includes(pm)) return pm
+        }
+        return defaultAccount ?? null
+      }
+
+      // 第一步：全量预检（账户映射），任何一笔无法解析都整批拒绝，避免“导了一半”。
+      const pending = []
+      const unmapped = new Map()
+      for (const row of staging) {
+        if (row.dedupe_status === 'duplicate_external') continue
+        if (row.dedupe_status === 'possible_duplicate' && !includePossibleDuplicates) continue
+        const name = resolveAccountName(row)
+        if (!name) {
+          const pm = String(row.payment_method ?? '').trim() || '（未提供支付方式）'
+          unmapped.set(pm, (unmapped.get(pm) ?? 0) + 1)
+          continue
+        }
+        pending.push({ row, accountName: name })
+      }
+      if (unmapped.size > 0) {
+        const list = [...unmapped.entries()].map(([pm, n]) => `${pm}（${n} 笔）`).join('、')
+        throw new CashbookError(
+          'IMPORT_ACCOUNT_UNMAPPED',
+          `有 ${[...unmapped.values()].reduce((a, b) => a + b, 0)} 笔交易的支付方式没有映射到账本账户：${list}。请在 account_map 里补充映射（键=支付方式原文，值=账户名），或提供 default_account。`,
+        )
+      }
+
+      // 第二步：正式写入（单事务内）。
+      const now = new Date().toISOString()
+      const insertTx = this.db.prepare(`
+        INSERT INTO transactions
+          (id, idempotency_key, kind, amount_cents, account_id, category, merchant, note, occurred_on, created_at, source, external_id, import_batch_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'import', ?, ?)
+      `)
+      let imported = 0
+      for (const { row, accountName } of pending) {
+        const account = this.#resolveActiveAccount(accountName, '导入')
+        const category = this.#classifyImportCategory(row.kind, row.merchant, row.category_hint)
+        const id = randomUUID()
+        try {
+          insertTx.run(
+            id, `import:${batch.id}:${row.row_no}`, row.kind, row.amount_cents, account.id,
+            category, row.merchant || null, row.note || null, row.occurred_on, now,
+            row.external_id || null, batch.id,
+          )
+        } catch (err) {
+          // 暂存之后、提交之前，另一批导入可能已写入同一外部单号（唯一索引保护）。标记为跳过而不是让整批失败。
+          if (String(err?.message ?? '').includes('UNIQUE')) {
+            this.db.prepare('UPDATE import_staging SET import_status = ?, tx_id = NULL WHERE id = ?').run('skipped', row.id)
+            continue
+          }
+          throw err
+        }
+        this.db.prepare('UPDATE import_staging SET import_status = ?, tx_id = ? WHERE id = ?').run('imported', id, row.id)
+        imported += 1
+      }
+      this.db.prepare("UPDATE import_staging SET import_status = 'skipped' WHERE batch_id = ? AND import_status = 'pending'").run(batch.id)
+      this.db.prepare("UPDATE import_batches SET status = 'committed', committed_at = ?, imported_count = ? WHERE id = ?")
+        .run(now, imported, batch.id)
+      return {
+        batch_id: batch.id,
+        imported_count: imported,
+        total_valid_rows: staging.length,
+        source: batch.source,
+        file_name: batch.file_name,
+      }
+    })
+  }
+
+  /**
+   * 按批次回滚：把该批次导入的全部有效交易整批作废（软删除，保留审计痕迹，可逐笔恢复）。
+   * @param {{ batchId: string, reason?: string }} input
+   */
+  rollbackImport({ batchId, reason = '撤销导入批次' }) {
+    return this.#tx(() => {
+      const batch = this.#getBatch(batchId)
+      if (!batch) throw new CashbookError('IMPORT_BATCH_NOT_FOUND', `找不到导入批次 "${String(batchId)}"`)
+      if (batch.status !== 'committed') {
+        throw new CashbookError('IMPORT_BATCH_STATUS', `批次状态为 "${batch.status}"，只有 committed 状态可以回滚`)
+      }
+      const why = requireText(reason, '回滚原因', 200)
+      const rows = this.db.prepare(`SELECT id FROM transactions WHERE import_batch_id = ? AND ${ACTIVE}`).all(batch.id)
+      const now = new Date().toISOString()
+      const upd = this.db.prepare('UPDATE transactions SET voided_at = ?, void_reason = ?, updated_at = ? WHERE id = ?')
+      for (const r of rows) upd.run(now, why, now, r.id)
+      this.db.prepare("UPDATE import_batches SET status = 'rolled_back', rolled_back_at = ? WHERE id = ?").run(now, batch.id)
+      return { batch_id: batch.id, voided_count: rows.length }
+    })
+  }
+
+  /** 列出最近的导入批次（默认 10 条）。 */
+  listImportBatches({ limit = 10 } = {}) {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+      throw new CashbookError('INVALID_LIMIT', `limit 必须是 1~50 之间的整数，收到 ${String(limit)}`)
+    }
+    return this.db.prepare('SELECT * FROM import_batches ORDER BY created_at DESC, rowid DESC LIMIT ?').all(limit)
+      .map((b) => ({
+        id: b.id,
+        source: b.source,
+        file_name: b.file_name,
+        file_sha256: String(b.file_sha256 ?? '').slice(0, 12),
+        format: b.format,
+        encoding: b.encoding,
+        status: b.status,
+        total_rows: b.total_rows,
+        skipped_count: b.skipped_count,
+        imported_count: b.imported_count,
+        date_min: b.date_min ?? '',
+        date_max: b.date_max ?? '',
+        income_cents: b.income_cents,
+        expense_cents: b.expense_cents,
+        created_at: b.created_at,
+        committed_at: b.committed_at ?? '',
+        rolled_back_at: b.rolled_back_at ?? '',
+      }))
+  }
+
+  /** 列出已学习的商户分类规则（调试与测试用）。 */
+  listMerchantRules() {
+    return this.db.prepare('SELECT pattern, category, source, updated_at FROM merchant_rules ORDER BY length(pattern) DESC, updated_at DESC').all()
   }
 
   /** 设置（新增或覆盖）某分类的月度支出预算。 */

@@ -23,7 +23,16 @@ import os from 'node:os'
 import Schema from '@deepseek-ai/schemastery'
 import { CashbookStore } from './src/store.js'
 import { buildCashbookTools, needsApproval, buildApprovalPrompt } from './src/tools.js'
-import { OVERVIEW_API_PATH, createOverviewHandler } from './src/api.js'
+import {
+  OVERVIEW_API_PATH,
+  IMPORT_PREVIEW_API_PATH,
+  IMPORT_COMMIT_API_PATH,
+  IMPORT_ROLLBACK_API_PATH,
+  createOverviewHandler,
+  createImportPreviewHandler,
+  createImportCommitHandler,
+  createImportRollbackHandler,
+} from './src/api.js'
 
 export const name = 'cashbook'
 
@@ -58,7 +67,7 @@ export function apply(ctx, config = {}) {
 
   const store = new CashbookStore({ dbPath })
 
-  // 注册 13 个 cashbook_* 工具（工具 schema 与 execute 实现见 src/tools.js）。
+  // 注册 14 个 cashbook_* 工具（工具 schema 与 execute 实现见 src/tools.js）。
   const tools = buildCashbookTools(store)
   for (const tool of tools) {
     ctx.tools.register(tool)
@@ -80,18 +89,22 @@ export function apply(ctx, config = {}) {
     })
   }
 
-  // 只读看板 HTTP 接口（供侧边栏「肥鱼钱包」面板拉取数据）。
+  // 只读看板 + 账单导入的 HTTP 接口（供侧边栏「肥鱼钱包」面板使用）。
   // 用 ctx.inject(['webServer'], ...) 做“可选依赖注入”：
   // 在 Web/桌面端存在 webServer 服务时才挂载 HTTP 路由；在纯 headless 无 HTTP 服务的环境里，插件照常提供工具，不会报错。
+  // 所有路由都走宿主 WebServer 默认鉴权策略 required：未通过宿主会话准入的请求在到达 handler 前就被拒绝。
   if (typeof ctx.inject === 'function') {
     ctx.inject(['webServer'], (scope) => {
-      // scope.effect 返回的清理函数会在卸载时调用，webServer.register 本身返回的就是“注销该路由”的函数
-      scope.effect(() => scope.webServer.register({
-        kind: 'exact',
-        path: OVERVIEW_API_PATH,
-        // 不传 auth：宿主默认 authPolicy 就是 'required'，未通过宿主会话准入的请求在到达 handler 前就被拒绝。
-        handler: createOverviewHandler(store),
-      }))
+      // scope.effect 返回的清理函数会在卸载时调用；webServer.register 本身返回“注销该路由”的函数。
+      const routes = [
+        { path: OVERVIEW_API_PATH, handler: createOverviewHandler(store) },
+        { path: IMPORT_PREVIEW_API_PATH, handler: createImportPreviewHandler(store) },
+        { path: IMPORT_COMMIT_API_PATH, handler: createImportCommitHandler(store) },
+        { path: IMPORT_ROLLBACK_API_PATH, handler: createImportRollbackHandler(store) },
+      ]
+      for (const route of routes) {
+        scope.effect(() => scope.webServer.register({ kind: 'exact', path: route.path, handler: route.handler }))
+      }
     })
   }
 

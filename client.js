@@ -25,6 +25,11 @@ window.__ModuleLoader__.load({
 
     const PANEL_ID = 'dsh-cashbook'
     const API_PATH = 'dsh-cashbook/api/overview'
+    const IMPORT_PREVIEW_PATH = 'dsh-cashbook/api/import/preview'
+    const IMPORT_COMMIT_PATH = 'dsh-cashbook/api/import/commit'
+    const IMPORT_ROLLBACK_PATH = 'dsh-cashbook/api/import/rollback'
+    const IMPORT_SOURCE_LABEL = { wechat: '微信账单', alipay: '支付宝账单', generic: '通用 CSV' }
+    const IMPORT_STATUS_LABEL = { staged: '待确认', committed: '已导入', rolled_back: '已撤销' }
 
     /** 把整数分格式化成元字符串（纯整数运算，不在浏览器里用浮点乘除算钱）。 */
     function fmtCents(cents) {
@@ -208,6 +213,109 @@ window.__ModuleLoader__.load({
       const accounts = data?.accounts || []
       const budgets = summary?.budgets || []
 
+      // ---------- 账单导入（v0.4.0） ----------
+      // 阶段：idle 未开始 → uploading 上传解析中 → preview 展示预览与映射 → committing 提交中 → done 完成；error 出错。
+      // 上传接口与提交接口都要求自定义头 x-cashbook-request: 1（防跨站伪造）+ 宿主会话鉴权。
+      const [imp, setImp] = React.useState({
+        phase: 'idle',
+        error: '',
+        fileName: '',
+        preview: null,
+        accountMap: {},
+        defaultAccount: '',
+        includePossibleDuplicates: false,
+        result: null,
+      })
+      const fileInputRef = React.useRef(null)
+
+      const onPickFile = async (event) => {
+        const file = event.target.files && event.target.files[0]
+        event.target.value = '' // 允许再次选择同一个文件
+        if (!file) return
+        setImp({
+          phase: 'uploading', error: '', fileName: file.name,
+          preview: null, accountMap: {}, defaultAccount: '', includePossibleDuplicates: false, result: null,
+        })
+        try {
+          const buf = await file.arrayBuffer()
+          const res = await fetch(apiUrl(IMPORT_PREVIEW_PATH), {
+            method: 'POST',
+            credentials: 'same-origin',
+            cache: 'no-store',
+            headers: {
+              'content-type': 'application/octet-stream',
+              'x-cashbook-request': '1',
+              'x-cashbook-filename': encodeURIComponent(file.name),
+            },
+            body: buf,
+          })
+          const body = await res.json().catch(() => ({}))
+          if (!res.ok) throw new Error(body.error || `上传失败（HTTP ${res.status}）`)
+          setImp((prev) => ({ ...prev, phase: 'preview', preview: body }))
+        } catch (err) {
+          setImp((prev) => ({ ...prev, phase: 'error', error: String(err?.message || err) }))
+        }
+      }
+
+      const commitImport = async () => {
+        const p = imp.preview
+        if (!p) return
+        setImp((prev) => ({ ...prev, phase: 'committing', error: '' }))
+        try {
+          const res = await fetch(apiUrl(IMPORT_COMMIT_PATH), {
+            method: 'POST',
+            credentials: 'same-origin',
+            cache: 'no-store',
+            headers: { 'content-type': 'application/json', 'x-cashbook-request': '1' },
+            body: JSON.stringify({
+              batchId: p.batch_id,
+              accountMap: imp.accountMap,
+              defaultAccount: imp.defaultAccount || undefined,
+              includePossibleDuplicates: imp.includePossibleDuplicates,
+            }),
+          })
+          const body = await res.json().catch(() => ({}))
+          if (!res.ok) throw new Error(body.error || `导入失败（HTTP ${res.status}）`)
+          setImp((prev) => ({ ...prev, phase: 'done', result: body, preview: null }))
+          load() // 导入成功后刷新整个看板
+        } catch (err) {
+          setImp((prev) => ({ ...prev, phase: 'preview', error: String(err?.message || err) }))
+        }
+      }
+
+      const rollbackBatch = async (batch) => {
+        const msg = `确定撤销批次「${batch.file_name}」吗？该批次导入的 ${batch.imported_count} 笔交易将被整批作废（可逐笔恢复）。`
+        if (!window.confirm(msg)) return
+        try {
+          const res = await fetch(apiUrl(IMPORT_ROLLBACK_PATH), {
+            method: 'POST',
+            credentials: 'same-origin',
+            cache: 'no-store',
+            headers: { 'content-type': 'application/json', 'x-cashbook-request': '1' },
+            body: JSON.stringify({ batchId: batch.id, reason: `看板撤销导入批次：${batch.file_name}` }),
+          })
+          const body = await res.json().catch(() => ({}))
+          if (!res.ok) throw new Error(body.error || `撤销失败（HTTP ${res.status}）`)
+          load()
+        } catch (err) {
+          setState((prev) => ({ ...prev, error: String(err?.message || err) }))
+        }
+      }
+
+      // 每种支付方式是否都已映射（或设置了默认账户）；未满足前不允许提交。
+      const unmappedMethods = imp.preview
+        ? imp.preview.payment_methods.filter((pm) => pm.new_count > 0 && !imp.accountMap[pm.payment_method])
+        : []
+      const canCommit = Boolean(imp.preview) && (unmappedMethods.length === 0 || imp.defaultAccount !== '')
+      const selectStyle = {
+        padding: '6px 8px',
+        borderRadius: '8px',
+        border: '1px solid rgba(128,128,128,0.28)',
+        background: 'rgba(128,128,128,0.08)',
+        color: 'inherit',
+        fontSize: '13px',
+      }
+
       return h(
         'div',
         { style: S.page, 'data-cashbook-panel': 'true' },
@@ -230,7 +338,24 @@ window.__ModuleLoader__.load({
               h('div', { style: S.muted }, data ? `账本概览 · ${data.month} · 只读视图（更新交易请直接对话记账并确认）` : '本地账本只读看板'),
             ),
           ),
-          h('button', { type: 'button', style: S.button, onClick: () => load(), disabled: state.loading }, state.loading ? '刷新中…' : '刷新数据'),
+          h('input', {
+            ref: fileInputRef,
+            type: 'file',
+            accept: '.csv,.xlsx',
+            style: { display: 'none' },
+            onChange: onPickFile,
+          }),
+          h(
+            'div',
+            { style: { display: 'flex', gap: '10px', flexWrap: 'wrap' } },
+            h('button', {
+              type: 'button',
+              style: S.button,
+              onClick: () => fileInputRef.current && fileInputRef.current.click(),
+              disabled: imp.phase === 'uploading' || imp.phase === 'committing',
+            }, imp.phase === 'uploading' ? '解析中…' : '导入账单'),
+            h('button', { type: 'button', style: S.button, onClick: () => load(), disabled: state.loading }, state.loading ? '刷新中…' : '刷新数据'),
+          ),
         ),
 
         // 错误与空状态提示
@@ -239,6 +364,109 @@ window.__ModuleLoader__.load({
           ? h('div', { style: { ...S.card, marginBottom: 18 } },
               h('div', { style: { fontWeight: 600, marginBottom: 6 } }, '账本还是空的'),
               h('div', { style: S.muted }, '回到会话对助手说：“帮我建一个微信零钱账户（初始 500 元）和一张招行信用卡（额度 2 万，账单日 5 号、还款日 23 号）”，创建后点击右上角“刷新数据”即可在这里看到。'))
+          : null,
+
+        // ---------- 账单导入面板（上传 / 预览 / 提交 / 结果） ----------
+        imp.phase !== 'idle'
+          ? h(
+              'div',
+              { style: { ...S.card, marginBottom: 18 } },
+              // 上传中
+              imp.phase === 'uploading'
+                ? h('div', { style: S.muted }, `正在解析「${imp.fileName}」…`)
+                : null,
+              // 解析出错
+              imp.phase === 'error'
+                ? h('div', null,
+                    h('div', { style: { color: '#ef4444', fontWeight: 600, marginBottom: 6 } }, '解析账单失败'),
+                    h('div', { style: S.muted }, imp.error),
+                    h('div', { style: { marginTop: 10 } },
+                      h('button', { type: 'button', style: S.button, onClick: () => fileInputRef.current && fileInputRef.current.click() }, '重新选择文件'),
+                      h('button', { type: 'button', style: { ...S.button, marginLeft: 8 }, onClick: () => setImp({ phase: 'idle', error: '', fileName: '', preview: null, accountMap: {}, defaultAccount: '', includePossibleDuplicates: false, result: null }) }, '关闭')))
+                : null,
+              // 预览与映射确认
+              imp.phase === 'preview' && imp.preview
+                ? h('div', null,
+                    h('div', { style: { fontWeight: 600, marginBottom: 8 } },
+                      `已解析「${imp.preview.file_name}」`,
+                      h('span', { style: S.badge }, IMPORT_SOURCE_LABEL[imp.preview.source] || imp.preview.source),
+                      h('span', { style: S.muted }, ` · ${imp.preview.format.toUpperCase()} · ${imp.preview.date_min} ~ ${imp.preview.date_max}`)),
+                    h('div', { style: S.muted, marginBottom: 10 },
+                      `可导入 ${imp.preview.new_count} 笔；单号重复 ${imp.preview.duplicate_count} 笔、疑似重复 ${imp.preview.possible_duplicate_count} 笔（默认跳过）；解析跳过 ${imp.preview.skipped_count} 笔。收入 ¥${fmtCents(imp.preview.income_cents)}、支出 ¥${fmtCents(imp.preview.expense_cents)}（可导入部分合计）。`),
+                    // 支付方式 → 账户映射
+                    imp.preview.payment_methods.length > 0
+                      ? h('div', { style: { marginBottom: 12 } },
+                          h('div', { style: { fontWeight: 600, marginBottom: 6 } }, '支付方式 → 账户映射'),
+                          imp.preview.payment_methods
+                            .filter((pm) => pm.new_count > 0)
+                            .map((pm) =>
+                              h('div', { key: pm.payment_method, style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, padding: '6px 0' } },
+                                h('span', { style: { flex: 1 } }, `${pm.payment_method}（${pm.new_count} 笔）`),
+                                h('select', {
+                                  style: selectStyle,
+                                  value: imp.accountMap[pm.payment_method] || '',
+                                  onChange: (e) => setImp((prev) => ({ ...prev, accountMap: { ...prev.accountMap, [pm.payment_method]: e.target.value } })),
+                                },
+                                  h('option', { value: '' }, '选择账户…'),
+                                  accounts.map((acc) => h('option', { key: acc.id, value: acc.name }, acc.name)))),
+                            ))
+                      : null,
+                    // 默认账户与疑似重复开关
+                    h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 10 } },
+                      h('span', { style: S.muted }, '未映射支付方式落到：'),
+                      h('select', {
+                        style: selectStyle,
+                        value: imp.defaultAccount,
+                        onChange: (e) => setImp((prev) => ({ ...prev, defaultAccount: e.target.value })),
+                      },
+                        h('option', { value: '' }, '不设置（有未映射时将无法提交）'),
+                        accounts.map((acc) => h('option', { key: acc.id, value: acc.name }, acc.name))),
+                      h('label', { style: { display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' } },
+                        h('input', {
+                          type: 'checkbox',
+                          checked: imp.includePossibleDuplicates,
+                          onChange: (e) => setImp((prev) => ({ ...prev, includePossibleDuplicates: e.target.checked })),
+                        }),
+                        h('span', { style: S.muted }, `包含 ${imp.preview.possible_duplicate_count} 笔疑似重复`))),
+                    // 初步分类与样例
+                    imp.preview.categories.length > 0
+                      ? h('div', { style: S.muted, marginBottom: 8 },
+                          `初步分类：${imp.preview.categories.slice(0, 10).map((c) => `${c.category} ${c.count}`).join('、')}${imp.preview.categories.length > 10 ? ' 等' : ''}`)
+                      : null,
+                    imp.preview.sample.length > 0
+                      ? h('div', { style: S.muted, marginBottom: 10 },
+                          `样例：${imp.preview.sample.map((s) => `${s.occurred_on} ${KIND_LABEL[s.kind] || s.kind} ¥${s.amount_yuan} ${s.merchant || ''}`).join('；')}`)
+                      : null,
+                    imp.preview.skipped_summary.length > 0
+                      ? h('div', { style: S.muted, marginBottom: 10 },
+                          `跳过：${imp.preview.skipped_summary.map((s) => `${s.label} ${s.count}`).join('；')}`)
+                      : null,
+                    imp.error ? h('div', { style: { color: '#ef4444', marginBottom: 10 } }, imp.error) : null,
+                    h('div', { style: { display: 'flex', gap: 10 } },
+                      h('button', {
+                        type: 'button',
+                        style: { ...S.button, fontWeight: 650 },
+                        onClick: commitImport,
+                        disabled: imp.phase === 'committing' || !canCommit,
+                      }, imp.phase === 'committing' ? '导入中…' : '确认导入'),
+                      !canCommit && imp.preview.new_count > 0
+                        ? h('span', { style: { ...S.muted, alignSelf: 'center' } }, '请先为每种支付方式选择账户，或设置默认账户')
+                        : null,
+                      h('button', {
+                        type: 'button',
+                        style: S.button,
+                        onClick: () => setImp({ phase: 'idle', error: '', fileName: '', preview: null, accountMap: {}, defaultAccount: '', includePossibleDuplicates: false, result: null }),
+                        disabled: imp.phase === 'committing',
+                      }, '取消')))
+                : null,
+              // 导入完成
+              imp.phase === 'done' && imp.result
+                ? h('div', null,
+                    h('div', { style: { fontWeight: 600, marginBottom: 6 } }, `已导入 ${imp.result.imported_count} 笔交易`),
+                    h('div', { style: S.muted, marginBottom: 10 }, `批次 ${imp.result.batch_id.slice(0, 8)}… · 来源 ${IMPORT_SOURCE_LABEL[imp.result.source] || imp.result.source} · 如需撤销，可在下方“导入记录”里操作。`),
+                    h('button', { type: 'button', style: S.button, onClick: () => setImp({ phase: 'idle', error: '', fileName: '', preview: null, accountMap: {}, defaultAccount: '', includePossibleDuplicates: false, result: null }) }, '关闭'))
+                : null,
+            )
           : null,
 
         // 三张汇总卡片
@@ -310,6 +538,33 @@ window.__ModuleLoader__.load({
                       h('div', { style: S.muted },
                         `每月 ${r.day_of_month} 号 · ${r.kind === 'transfer' ? `${r.from_account} → ${r.to_account}` : r.account}${r.category ? ` · ${r.category}` : ''}`)),
                     h('div', { style: { fontWeight: 650 } }, `¥${fmtCents(r.amount_cents)}`)),
+                ),
+              ),
+            )
+          : null,
+
+        // 导入记录（最近 5 个批次，可撤销已导入批次）
+        data && Array.isArray(data.import_batches) && data.import_batches.length > 0
+          ? h(
+              'div',
+              null,
+              h('h2', { style: S.sectionTitle }, '导入记录'),
+              h(
+                'div',
+                { style: S.card },
+                data.import_batches.map((b) =>
+                  h('div', { key: b.id, style: S.row },
+                    h('div', null,
+                      h('div', { style: { fontWeight: 550 } },
+                        `${b.file_name}`,
+                        h('span', { style: S.badge }, IMPORT_STATUS_LABEL[b.status] || b.status),
+                        h('span', { style: S.muted }, ` · ${IMPORT_SOURCE_LABEL[b.source] || b.source}`)),
+                      h('div', { style: S.muted },
+                        `导入 ${b.imported_count}/${b.total_rows} 笔 · ${b.date_min} ~ ${b.date_max} · 收 ¥${fmtCents(b.income_cents)} 支 ¥${fmtCents(b.expense_cents)}`)),
+                    b.status === 'committed'
+                      ? h('button', { type: 'button', style: { ...S.button, flexShrink: 0 }, onClick: () => rollbackBatch(b) }, '撤销')
+                      : null,
+                  ),
                 ),
               ),
             )

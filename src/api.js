@@ -16,8 +16,26 @@
  */
 
 import { localTodayIso } from './money.js'
+import { CashbookError } from './money.js'
+import { parseBillBuffer, IMPORT_LIMITS } from './import.js'
 
 export const OVERVIEW_API_PATH = '/dsh-cashbook/api/overview'
+export const IMPORT_PREVIEW_API_PATH = '/dsh-cashbook/api/import/preview'
+export const IMPORT_COMMIT_API_PATH = '/dsh-cashbook/api/import/commit'
+export const IMPORT_ROLLBACK_API_PATH = '/dsh-cashbook/api/import/rollback'
+
+/**
+ * 防跨站请求伪造（CSRF）的自定义请求头。
+ * 浏览器跨站提交的简单表单/fetch 无法携带自定义头（会触发 CORS 预检并被拒绝），
+ * 因此要求所有“会改数据”的 POST 请求带上它，作为宿主会话鉴权之外的第二道防线。
+ */
+export const CSRF_HEADER = 'x-cashbook-request'
+
+/** 上传文件的请求体大小上限（与 IMPORT_LIMITS.maxFileBytes 一致）。 */
+const UPLOAD_BODY_LIMIT = IMPORT_LIMITS.maxFileBytes
+
+/** JSON 请求体大小上限（commit / rollback 只传批次 id 与映射，很小）。 */
+const JSON_BODY_LIMIT = 64 * 1024
 
 /**
  * 构造看板数据（纯读库操作，抽出来方便测试与复用）。
@@ -37,6 +55,8 @@ export function buildOverviewPayload(store) {
     bills: store.upcomingBills({ days: 30 }),
     // v0.3.0：看板展示启用中的定期记账规则（只读）
     recurring: store.listRecurringRules(),
+    // v0.4.0：看板展示最近的导入批次（供“导入账单”面板回滚）
+    import_batches: store.listImportBatches({ limit: 5 }),
   }
 }
 
@@ -51,6 +71,151 @@ function sendJson(res, status, body, extraHeaders = {}) {
     ...extraHeaders,
   })
   res.end(json)
+}
+
+/** 读取请求体字节，超过 limit 直接抛错（防止恶意超大请求撑爆内存）。 */
+async function readBody(req, limit) {
+  const chunks = []
+  let total = 0
+  for await (const chunk of req) {
+    total += chunk.length
+    if (total > limit) {
+      throw new CashbookError('BODY_TOO_LARGE', `请求体超过大小上限（${Math.round(limit / 1024 / 1024 * 10) / 10} MB）`)
+    }
+    chunks.push(chunk)
+  }
+  return Buffer.concat(chunks)
+}
+
+/** 校验方法与 CSRF 头；不满足时写响应并返回 false。 */
+function guardRequest(req, res, { method = 'POST' } = {}) {
+  if (req.method !== method) {
+    sendJson(res, 405, { error: 'Method Not Allowed' }, { allow: method })
+    return false
+  }
+  if (req.headers?.[CSRF_HEADER] !== '1') {
+    sendJson(res, 403, { error: `缺少必需请求头 ${CSRF_HEADER}: 1` })
+    return false
+  }
+  return true
+}
+
+/** 统一的错误响应：业务错误（CashbookError）返回 400 与原信息；未知错误返回 500 通用文案。 */
+function sendError(res, err) {
+  if (err instanceof CashbookError) {
+    sendJson(res, 400, { error: err.message, code: err.code })
+    return
+  }
+  console.error('[dsh-cashbook] 导入接口处理失败：', err)
+  sendJson(res, 500, { error: '处理失败，请查看 DSH 服务端日志' })
+}
+
+/**
+ * 创建 POST /dsh-cashbook/api/import/preview 请求处理函数。
+ * 请求体是账单文件的原始字节（application/octet-stream）；
+ * 文件名放在 x-cashbook-filename 头里（encodeURIComponent 编码）。
+ * 只解析并暂存（写 import_batches / import_staging），不写正式账本。
+ * @param {import('./store.js').CashbookStore} store
+ */
+export function createImportPreviewHandler(store) {
+  return async function handleImportPreview(req, res) {
+    try {
+      if (!guardRequest(req, res)) return
+      const body = await readBody(req, UPLOAD_BODY_LIMIT)
+      if (body.length === 0) {
+        sendJson(res, 400, { error: '请求体为空，请上传账单文件内容' })
+        return
+      }
+      const rawName = req.headers?.['x-cashbook-filename']
+      let fileName = '未命名账单'
+      if (typeof rawName === 'string' && rawName.length > 0) {
+        try { fileName = decodeURIComponent(rawName) } catch { fileName = rawName }
+      }
+      // URL 查询参数可带 source=generic 与 column_map（看板上传暂不支持通用映射，保留扩展）。
+      const url = new URL(req.url ?? '/', 'http://localhost')
+      const source = url.searchParams.get('source') || 'auto'
+      const lower = fileName.toLowerCase()
+      if (lower.endsWith('.xls')) {
+        sendJson(res, 400, { error: '暂不支持老式 .xls 格式，请在 Excel/WPS 里另存为 .xlsx 或 CSV 后再上传' })
+        return
+      }
+      const parsed = parseBillBuffer(body, { fileName, source })
+      if (parsed.rows.length === 0) {
+        const reasons = parsed.skipped_summary.map((s) => `${s.label} ${s.count} 笔`).join('；') || '无'
+        sendJson(res, 400, { error: `账单中没有可导入的交易记录（共 ${parsed.total_rows} 行，全部跳过：${reasons}）` })
+        return
+      }
+      const { createHash } = await import('node:crypto')
+      const fileSha256 = createHash('sha256').update(body).digest('hex')
+      const preview = store.stageImport({
+        source: parsed.source,
+        fileName,
+        fileSha256,
+        format: parsed.format,
+        encoding: parsed.encoding,
+        parsed,
+      })
+      sendJson(res, 200, { ...preview, accounts: store.listAccounts().map((a) => a.name) })
+    } catch (err) {
+      sendError(res, err)
+    }
+  }
+}
+
+/**
+ * 创建 POST /dsh-cashbook/api/import/commit 请求处理函数。
+ * JSON 请求体：{ batchId, accountMap?, defaultAccount?, includePossibleDuplicates? }
+ * @param {import('./store.js').CashbookStore} store
+ */
+export function createImportCommitHandler(store) {
+  return async function handleImportCommit(req, res) {
+    try {
+      if (!guardRequest(req, res)) return
+      const body = await readBody(req, JSON_BODY_LIMIT)
+      let payload
+      try { payload = JSON.parse(body.toString('utf8') || '{}') } catch { payload = null }
+      if (!payload || typeof payload.batchId !== 'string' || payload.batchId.trim() === '') {
+        sendJson(res, 400, { error: '请求体必须是 JSON 且包含 batchId（先上传文件生成预览批次）' })
+        return
+      }
+      const result = store.commitImport({
+        batchId: payload.batchId,
+        accountMap: typeof payload.accountMap === 'object' && payload.accountMap !== null ? payload.accountMap : {},
+        defaultAccount: typeof payload.defaultAccount === 'string' ? payload.defaultAccount : undefined,
+        includePossibleDuplicates: payload.includePossibleDuplicates === true,
+      })
+      sendJson(res, 200, result)
+    } catch (err) {
+      sendError(res, err)
+    }
+  }
+}
+
+/**
+ * 创建 POST /dsh-cashbook/api/import/rollback 请求处理函数。
+ * JSON 请求体：{ batchId, reason? }
+ * @param {import('./store.js').CashbookStore} store
+ */
+export function createImportRollbackHandler(store) {
+  return async function handleImportRollback(req, res) {
+    try {
+      if (!guardRequest(req, res)) return
+      const body = await readBody(req, JSON_BODY_LIMIT)
+      let payload
+      try { payload = JSON.parse(body.toString('utf8') || '{}') } catch { payload = null }
+      if (!payload || typeof payload.batchId !== 'string' || payload.batchId.trim() === '') {
+        sendJson(res, 400, { error: '请求体必须是 JSON 且包含 batchId' })
+        return
+      }
+      const result = store.rollbackImport({
+        batchId: payload.batchId,
+        reason: typeof payload.reason === 'string' ? payload.reason : undefined,
+      })
+      sendJson(res, 200, result)
+    } catch (err) {
+      sendError(res, err)
+    }
+  }
 }
 
 /**
