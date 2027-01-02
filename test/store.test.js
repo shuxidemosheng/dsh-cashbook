@@ -15,6 +15,8 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { CashbookStore } from '../src/store.js'
 import { CashbookError, localTodayIso } from '../src/money.js'
+import { buildAnnualWorkbook, buildAnnualHtml } from '../src/report.js'
+import { readXlsxRows } from '../src/import.js'
 
 /** 造一个建好三类典型账户的内存账本，方便每个用例直接记账。 */
 function makeStore() {
@@ -828,6 +830,219 @@ test('v0.5.0 每日摘要：账单/预算预警/临期应收应付/月末结账�
     const afterClose = store.digest({ todayIso: '2027-01-30', days: 7 })
     assert.equal(afterClose.month_closed, true)
     assert.ok(!afterClose.reminders.some((r) => /本月即将结束/.test(r)))
+  } finally {
+    store.close()
+  }
+})
+
+test('v0.6.0 预算增强：年度预算、按账户预算、结转、80%/100% 预警与变更历史', () => {
+  const store = makeStore()
+  try {
+    // 月度分类预算 1000 元，开启结转
+    const b1 = store.setBudget({ category: '餐饮', amountCents: 100000, rollover: true })
+    assert.equal(b1.period, 'monthly')
+    assert.equal(b1.rollover, true)
+    // 上月（2027-02）花 400 元 → 剩余 600 结转到 3 月，3 月有效额度 1600
+    store.recordTransaction({ kind: 'expense', amountCents: 40000, account: '微信零钱', category: '餐饮', idempotencyKey: 'bg-1', occurredOn: '2027-02-10' })
+    store.recordTransaction({ kind: 'expense', amountCents: 90000, account: '微信零钱', category: '餐饮', idempotencyKey: 'bg-2', occurredOn: '2027-03-10' })
+    const mar = store.summary({ month: '2027-03' })
+    const food = mar.budgets.find((b) => b.category === '餐饮' && b.period === 'monthly')
+    assert.equal(food.budget_cents, 100000)
+    assert.equal(food.effective_budget_cents, 160000, '1000 + 上月剩余 600 = 1600')
+    assert.equal(food.spent_cents, 90000)
+    assert.equal(food.remaining_cents, 70000)
+    assert.equal(food.alert_level, 'ok', '已用 56.3% 未到 80%')
+    // 80% 预警：再花 700 元 → 已用 1600/1600 = 100%（剩余 0 不超支）→ warning
+    store.recordTransaction({ kind: 'expense', amountCents: 70000, account: '微信零钱', category: '餐饮', idempotencyKey: 'bg-3', occurredOn: '2027-03-11' })
+    const warn = store.summary({ month: '2027-03' }).budgets.find((b) => b.category === '餐饮')
+    assert.equal(warn.alert_level, 'warning')
+    assert.equal(warn.used_percent, 100)
+    // 超支 → exceeded
+    store.recordTransaction({ kind: 'expense', amountCents: 100, account: '微信零钱', category: '餐饮', idempotencyKey: 'bg-4', occurredOn: '2027-03-12' })
+    const over = store.summary({ month: '2027-03' }).budgets.find((b) => b.category === '餐饮')
+    assert.equal(over.alert_level, 'exceeded')
+    assert.equal(over.over_budget, true)
+
+    // 年度总预算 12000 元：统计当年 1/1 至查询月末
+    store.setBudget({ category: '*', period: 'yearly', amountCents: 1200000 })
+    store.recordTransaction({ kind: 'expense', amountCents: 50000, account: '微信零钱', category: '购物', idempotencyKey: 'bg-5', occurredOn: '2027-01-15' })
+    store.recordTransaction({ kind: 'expense', amountCents: 30000, account: '微信零钱', category: '购物', idempotencyKey: 'bg-6', occurredOn: '2027-04-01' })
+    const yearly = store.summary({ month: '2027-03' }).budgets.find((b) => b.period === 'yearly')
+    // 2027-01 500 + 2027-02 400 + 2027-03 1601 = 2501 元；4 月不计入
+    assert.equal(yearly.spent_cents, 50000 + 40000 + 160100)
+    assert.equal(yearly.alert_level, 'ok')
+
+    // 按账户预算：只统计招行信用卡的餐饮支出
+    store.setBudget({ category: '餐饮', account: '招行信用卡', amountCents: 50000 })
+    store.recordTransaction({ kind: 'expense', amountCents: 30000, account: '招行信用卡', category: '餐饮', idempotencyKey: 'bg-7', occurredOn: '2027-03-05' })
+    const scoped = store.summary({ month: '2027-03' }).budgets.find((b) => b.category === '餐饮' && b.account === '招行信用卡')
+    assert.equal(scoped.spent_cents, 30000)
+    assert.equal(scoped.alert_level, 'ok', '300/500 = 60% 未到 80%')
+    store.recordTransaction({ kind: 'expense', amountCents: 15000, account: '招行信用卡', category: '餐饮', idempotencyKey: 'bg-8', occurredOn: '2027-03-06' })
+    const scopedWarn = store.summary({ month: '2027-03' }).budgets.find((b) => b.category === '餐饮' && b.account === '招行信用卡')
+    assert.equal(scopedWarn.spent_cents, 45000)
+    assert.equal(scopedWarn.alert_level, 'warning', '450/500 = 90%')
+
+    // 变更历史：设置与删除都留痕
+    const history = store.listBudgetHistory({ limit: 50 })
+    assert.ok(history.some((h) => h.category === '餐饮' && h.action === 'set' && h.rollover === true))
+    assert.ok(history.some((h) => h.period === 'yearly' && h.action === 'set'))
+    store.deleteBudget({ category: '餐饮', account: '招行信用卡' })
+    assert.ok(!store.listBudgets().some((b) => b.category === '餐饮' && b.account === '招行信用卡'))
+    assert.ok(store.listBudgetHistory({ category: '餐饮' }).some((h) => h.action === 'delete' && h.account === '招行信用卡'))
+    assert.throws(() => store.deleteBudget({ category: '不存在的分类' }), (e) => e.code === 'BUDGET_NOT_FOUND')
+    assert.throws(() => store.setBudget({ category: '餐饮', amountCents: 100, period: 'weekly' }), (e) => e.code === 'INVALID_PARAM')
+  } finally {
+    store.close()
+  }
+})
+
+test('v0.6.0 旧账本 budgets 表自动迁移：保留历史预算并补齐 account/rollover 字段', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'cashbook-budget-migrate-'))
+  const dbPath = path.join(dir, 'old.sqlite')
+  // 用 v0.5 旧结构手工建 budgets 表并写入一条月度预算
+  const raw = new DatabaseSync(dbPath)
+  raw.exec(`
+    CREATE TABLE budgets (
+      category TEXT NOT NULL,
+      period TEXT NOT NULL DEFAULT 'monthly' CHECK (period = 'monthly'),
+      amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (category, period)
+    ) STRICT;
+  `)
+  raw.prepare('INSERT INTO budgets (category, period, amount_cents, updated_at) VALUES (?, ?, ?, ?)')
+    .run('餐饮', 'monthly', 150000, '2026-12-01T00:00:00.000Z')
+  raw.close()
+
+  const store = new CashbookStore({ dbPath })
+  try {
+    const budgets = store.listBudgets()
+    assert.equal(budgets.length, 1)
+    assert.equal(budgets[0].category, '餐饮')
+    assert.equal(budgets[0].amount_cents, 150000)
+    assert.equal(budgets[0].account, '')
+    assert.equal(budgets[0].rollover, false)
+    // 迁移后可以正常写入新周期/按账户预算
+    store.setBudget({ category: '餐饮', amountCents: 160000, rollover: true })
+    store.setBudget({ category: '餐饮', period: 'yearly', amountCents: 1800000 })
+    assert.equal(store.listBudgets().length, 2)
+  } finally {
+    store.close()
+  }
+})
+
+test('v0.6.0 报表：月度趋势、分类占比与环比、商户 Top、净资产曲线与年度报告', () => {
+  const store = makeStore()
+  try {
+    store.recordTransaction({ kind: 'expense', amountCents: 10000, account: '微信零钱', category: '餐饮', merchant: '星巴克', idempotencyKey: 'rp-1', occurredOn: '2026-11-10' })
+    store.recordTransaction({ kind: 'expense', amountCents: 13500, account: '微信零钱', category: '餐饮', merchant: '星巴克', idempotencyKey: 'rp-2', occurredOn: '2026-12-10' })
+    store.recordTransaction({ kind: 'expense', amountCents: 5000, account: '招行储蓄卡', category: '交通', merchant: '滴滴', idempotencyKey: 'rp-3', occurredOn: '2026-12-12' })
+    store.recordTransaction({ kind: 'income', amountCents: 100000, account: '招行储蓄卡', category: '工资', idempotencyKey: 'rp-4', occurredOn: '2026-12-05' })
+    // 作废与余额校准不应污染收支报表
+    const voided = store.recordTransaction({ kind: 'expense', amountCents: 9999, account: '微信零钱', category: '餐饮', merchant: '作废店', idempotencyKey: 'rp-5', occurredOn: '2026-12-15' })
+    store.setTransactionVoid({ id: voided.transaction.id, voided: true, reason: '测试' })
+    store.reconcileAccount({ account: '微信零钱', actualBalanceCents: 40000, idempotencyKey: 'rp-rec' })
+
+    const trend = store.monthlyTrend({ months: 2, endMonth: '2026-12' })
+    assert.equal(trend.length, 2)
+    assert.equal(trend[0].month, '2026-11')
+    assert.equal(trend[0].expense_cents, 10000)
+    assert.equal(trend[1].month, '2026-12')
+    assert.equal(trend[1].expense_cents, 18500)
+    assert.equal(trend[1].income_cents, 100000)
+    assert.equal(trend[1].net_cents, 81500)
+
+    const cats = store.categoryBreakdown({ month: '2026-12' })
+    const food = cats.categories.find((c) => c.category === '餐饮')
+    assert.equal(food.expense_cents, 13500)
+    assert.equal(food.prev_expense_cents, 10000)
+    assert.equal(food.change_cents, 3500)
+    assert.equal(food.has_previous, true)
+    assert.equal(food.change_percent, 35, '餐饮环比 +35%')
+    assert.equal(food.share_percent, 73, '13500/18500 = 72.97% → 73.0')
+    const traffic = cats.categories.find((c) => c.category === '交通')
+    assert.equal(traffic.has_previous, false)
+    assert.equal(traffic.change_percent, 0)
+
+    const merchants = store.merchantTop({ limit: 5, month: '2026-12' })
+    assert.deepEqual(merchants.items.map((m) => m.merchant), ['星巴克', '滴滴'])
+    assert.equal(merchants.items[0].expense_cents, 13500)
+    assert.equal(merchants.items[0].count, 1)
+
+    const nw = store.netWorthSeries({ months: 2, endMonth: '2026-12' })
+    assert.equal(nw.length, 2)
+    // 2026-11-30：期初 50000 + 1000000 - 10000 = 1040000
+    assert.equal(nw[0].net_worth_cents, 1040000)
+    // 2026-12-31：1040000 + 100000 - 13500 - 5000 = 1121500（今天的对账交易在 2027-01 不计入）
+    assert.equal(nw[1].net_worth_cents, 1121500)
+
+    store.setBudget({ category: '餐饮', amountCents: 150000 })
+    const report = store.annualReport({ year: 2026 })
+    assert.equal(report.year, 2026)
+    assert.equal(report.months.length, 12)
+    assert.equal(report.totals.income_cents, 100000)
+    assert.equal(report.totals.expense_cents, 10000 + 13500 + 5000)
+    assert.equal(report.categories[0].category, '餐饮')
+    assert.equal(report.categories[0].expense_cents, 10000 + 13500)
+    assert.equal(report.top_merchants[0].merchant, '星巴克')
+    assert.equal(report.budgets.length, 1)
+    assert.ok(Array.isArray(report.budget_history))
+    assert.equal(report.net_worth.date, '2026-12-31')
+    assert.equal(report.net_worth.net_worth_cents, 1121500)
+
+    // XLSX 生成后用项目自己的解析器回读校验（zip + OOXML 结构正确）
+    const xlsx = buildAnnualWorkbook(report)
+    assert.ok(Buffer.isBuffer(xlsx) && xlsx.length > 1000)
+    const rows = readXlsxRows(xlsx)
+    assert.equal(rows[0][0], '项目')
+    assert.equal(rows[1][0], '年份')
+    assert.equal(rows[1][1], '2026')
+    // HTML 报告包含关键内容且做转义
+    store.recordTransaction({ kind: 'expense', amountCents: 100, account: '微信零钱', category: '餐饮', merchant: '<script>alert(1)</script>', idempotencyKey: 'rp-xss', occurredOn: '2026-12-20' })
+    const html = buildAnnualHtml(store.annualReport({ year: 2026 }))
+    assert.ok(html.includes('2026 年度报告'))
+    assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'))
+    assert.ok(!html.includes('<script>alert(1)</script>'))
+  } finally {
+    store.close()
+  }
+})
+
+test('v0.6.0 现金流预测：定期规则、信用卡还款日、预算摊平与最低余额', () => {
+  const store = makeStore()
+  try {
+    store.addRecurringRule({ title: '工资', kind: 'income', amountCents: 800000, dayOfMonth: 10, account: '招行储蓄卡', startMonth: '2027-01' })
+    store.addRecurringRule({ title: '房租', kind: 'expense', amountCents: 200000, dayOfMonth: 1, account: '招行储蓄卡', startMonth: '2027-01' })
+    // 信用卡欠款 300 元（2027-01-23 还款日）
+    store.recordTransaction({ kind: 'expense', amountCents: 30000, account: '招行信用卡', category: '购物', idempotencyKey: 'fc-1', occurredOn: '2027-01-02' })
+    // 本月餐饮预算 1000，已花 900（微信零钱），剩余 100 元在 1/3~1/31 摊平
+    store.setBudget({ category: '餐饮', amountCents: 100000 })
+    store.recordTransaction({ kind: 'expense', amountCents: 90000, account: '微信零钱', category: '餐饮', idempotencyKey: 'fc-2', occurredOn: '2027-01-02' })
+
+    const f = store.forecast({ days: 30, fromDateIso: '2027-01-03' })
+    assert.equal(f.from, '2027-01-03')
+    assert.equal(f.days, 30)
+    // 流动资金 = 微信零钱 50000-90000? 不对：初始 50000 分 = 500 元，支出 900 元会变负；改用招行储蓄卡 10000 元 + 微信零钱 -400 元 = 9600 元
+    assert.equal(f.starting_liquid_cents, 50000 + 1000000 - 90000)
+    const incomeEv = f.events.find((e) => e.type === 'recurring' && e.direction === 'in' && e.title === '工资')
+    assert.ok(incomeEv && incomeEv.date === '2027-01-10' && incomeEv.amount_cents === 800000)
+    const repayEv = f.events.find((e) => e.type === 'credit_repayment')
+    assert.ok(repayEv && repayEv.date === '2027-01-23' && repayEv.amount_cents === 30000)
+    const rentEv = f.events.find((e) => e.type === 'recurring' && e.direction === 'out' && e.title === '房租')
+    assert.ok(rentEv && rentEv.date === '2027-02-01' && rentEv.amount_cents === 200000)
+    assert.equal(f.next_income_date, '2027-01-10')
+    assert.equal(f.budget_burn_cents, 10000, '当月剩余预算 100 元摊平')
+    assert.ok(f.budget_daily_burn_cents > 0)
+    assert.equal(f.daily.length, 31)
+    // 到账前最低余额日期必须早于 2027-01-10
+    assert.ok(f.lowest_before_next_income_date >= '2027-01-03' && f.lowest_before_next_income_date < '2027-01-10')
+    // 手动核对 1/9 余额：起始 960000 - 7 天预算消耗（1/3~1/9）
+    const day9 = f.daily.find((d) => d.date === '2027-01-09')
+    assert.ok(day9 && day9.balance_cents < f.starting_liquid_cents)
+    // 参数校验
+    assert.throws(() => store.forecast({ days: 0 }), (e) => e.code === 'INVALID_DAYS')
+    assert.throws(() => store.forecast({ days: 91 }), (e) => e.code === 'INVALID_DAYS')
   } finally {
     store.close()
   }

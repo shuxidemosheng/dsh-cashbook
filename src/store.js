@@ -205,11 +205,26 @@ CREATE INDEX IF NOT EXISTS idx_tx_account ON transactions(account_id);
 
 CREATE TABLE IF NOT EXISTS budgets (
   category TEXT NOT NULL,
-  period TEXT NOT NULL DEFAULT 'monthly' CHECK (period = 'monthly'),
+  period TEXT NOT NULL DEFAULT 'monthly' CHECK (period IN ('monthly', 'yearly')),
+  account TEXT NOT NULL DEFAULT '',
   amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+  rollover INTEGER NOT NULL DEFAULT 0 CHECK (rollover IN (0, 1)),
   updated_at TEXT NOT NULL,
-  PRIMARY KEY (category, period)
+  PRIMARY KEY (category, period, account)
 ) STRICT;
+
+-- 预算变更历史（v0.6.0）：每次设置/删除预算都留一条记录，便于追溯预算调整过程。
+CREATE TABLE IF NOT EXISTS budget_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  category TEXT NOT NULL,
+  period TEXT NOT NULL,
+  account TEXT NOT NULL DEFAULT '',
+  amount_cents INTEGER NOT NULL,
+  rollover INTEGER NOT NULL DEFAULT 0,
+  action TEXT NOT NULL CHECK (action IN ('set', 'delete')),
+  changed_at TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_budget_history_time ON budget_history(changed_at);
 
 CREATE TABLE IF NOT EXISTS categories (
   name TEXT PRIMARY KEY,
@@ -493,6 +508,28 @@ export class CashbookStore {
     // v0.5.0：导入批次新增“已关联到已有交易”的数量（对账匹配链接），旧库补列。
     const batchCols = new Set(this.db.prepare('PRAGMA table_info(import_batches)').all().map((c) => c.name))
     if (!batchCols.has('linked_count')) this.db.exec('ALTER TABLE import_batches ADD COLUMN linked_count INTEGER NOT NULL DEFAULT 0')
+    // v0.6.0：budgets 表新增 period=yearly、按账户预算 account 与结转 rollover。
+    // SQLite 无法修改已有表的 CHECK 约束与主键，旧库（缺少 account 列）需要重建表并把历史预算原样迁移过去。
+    const budgetCols = new Set(this.db.prepare('PRAGMA table_info(budgets)').all().map((c) => c.name))
+    if (!budgetCols.has('account')) {
+      this.db.exec('ALTER TABLE budgets RENAME TO budgets_legacy_v05')
+      this.db.exec(`
+        CREATE TABLE budgets (
+          category TEXT NOT NULL,
+          period TEXT NOT NULL DEFAULT 'monthly' CHECK (period IN ('monthly', 'yearly')),
+          account TEXT NOT NULL DEFAULT '',
+          amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+          rollover INTEGER NOT NULL DEFAULT 0 CHECK (rollover IN (0, 1)),
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (category, period, account)
+        ) STRICT;
+      `)
+      this.db.exec(`
+        INSERT INTO budgets (category, period, account, amount_cents, rollover, updated_at)
+        SELECT category, period, '', amount_cents, 0, updated_at FROM budgets_legacy_v05;
+      `)
+      this.db.exec('DROP TABLE budgets_legacy_v05')
+    }
     // 内置分类只补缺失项（INSERT OR IGNORE），用户自定义的分类与别名不会被覆盖。
     const ins = this.db.prepare(
       'INSERT OR IGNORE INTO categories (name, kind, aliases, is_builtin, sort_order) VALUES (?, ?, ?, 1, ?)',
@@ -1158,25 +1195,8 @@ export class CashbookStore {
       })
     }
 
-    // 预算核对：'*' 代表“当月全部支出总预算”，其余 category 按分类名匹配支出。
-    const budgetRows = this.db.prepare('SELECT category, amount_cents FROM budgets ORDER BY category').all()
-    const budgets = budgetRows.map((b) => {
-      const spentCents = b.category === '*' ? expenseCents : (expenseByCategory.get(b.category) ?? 0)
-      const remainingCents = b.amount_cents - spentCents
-      // 百分比仅用于展示比例，不是金额存储；分母保底 1 避免除零（amount_cents 本身有 >0 约束）。
-      const usedPercent = Math.round((spentCents / b.amount_cents) * 1000) / 10
-      return {
-        category: b.category,
-        budget_cents: b.amount_cents,
-        budget_yuan: formatCents(b.amount_cents),
-        spent_cents: spentCents,
-        spent_yuan: formatCents(spentCents),
-        remaining_cents: remainingCents,
-        remaining_yuan: formatCents(remainingCents),
-        used_percent: usedPercent,
-        over_budget: remainingCents < 0,
-      }
-    })
+    // 预算核对（v0.6.0）：支持月度/年度、按账户、结转（rollover）与 80%/100% 阈值分级。
+    const budgets = this.#evaluateBudgets({ month, monthStart: start, nextStart })
 
     return {
       month,
@@ -1766,27 +1786,174 @@ export class CashbookStore {
     return this.db.prepare('SELECT pattern, category, source, updated_at FROM merchant_rules ORDER BY length(pattern) DESC, updated_at DESC').all()
   }
 
-  /** 设置（新增或覆盖）某分类的月度支出预算。 */
-  setBudget({ category, amountCents }) {
+  /**
+   * 统计某分类/某账户在一段半开区间 [start, endExclusive) 内的支出合计（排除余额校准与应收应付）。
+   * category='*' 表示全部分类；account='' 表示全部账户。
+   */
+  #expenseForRange({ category, account, start, endExclusive }) {
+    const where = [`voided_at IS NULL`, `kind = 'expense'`, `source NOT IN ('reconcile', 'iou')`, 'occurred_on >= ?', 'occurred_on < ?']
+    const params = [start, endExclusive]
+    if (category !== '*') {
+      where.push('category = ?')
+      params.push(category)
+    }
+    if (account) {
+      where.push('account_id = (SELECT id FROM accounts WHERE name = ?)')
+      params.push(account)
+    }
+    const row = this.db.prepare(`SELECT COALESCE(SUM(amount_cents), 0) AS total FROM transactions WHERE ${where.join(' AND ')}`).get(...params)
+    return row?.total ?? 0
+  }
+
+  /**
+   * 评估全部预算在指定月份的执行情况。
+   * - monthly：统计该自然月支出；rollover=true 时把上一个月的剩余（可为负）结转到本月，effective = 基础额度 + 上月剩余。
+   * - yearly：统计该年 1 月 1 日至查询月末的支出；rollover=true 时把上一整年的剩余结转到本年。
+   * - account 非空：只统计该账户名下的支出。
+   * - alert_level：spent 超过 effective → exceeded；使用率 ≥80% → warning；否则 ok。
+   */
+  #evaluateBudgets({ month, monthStart, nextStart }) {
+    const rows = this.db.prepare('SELECT category, period, account, amount_cents, rollover FROM budgets ORDER BY category, period, account').all()
+    const y = Number(month.slice(0, 4))
+    const m = Number(month.slice(5, 7))
+    return rows.map((b) => {
+      const baseCents = b.amount_cents
+      let spentCents
+      let effectiveCents = baseCents
+      if (b.period === 'yearly') {
+        const yearStart = `${y}-01-01`
+        spentCents = this.#expenseForRange({ category: b.category, account: b.account, start: yearStart, endExclusive: nextStart })
+        if (b.rollover === 1) {
+          const prevYearSpent = this.#expenseForRange({ category: b.category, account: b.account, start: `${y - 1}-01-01`, endExclusive: yearStart })
+          effectiveCents = baseCents + (baseCents - prevYearSpent)
+        }
+      } else {
+        spentCents = this.#expenseForRange({ category: b.category, account: b.account, start: monthStart, endExclusive: nextStart })
+        if (b.rollover === 1) {
+          const prev = addMonths(month, -1)
+          const prevStart = `${prev}-01`
+          const prevSpent = this.#expenseForRange({ category: b.category, account: b.account, start: prevStart, endExclusive: monthStart })
+          effectiveCents = baseCents + (baseCents - prevSpent)
+        }
+      }
+      // 结转后有效额度可能 ≤0（连续超支），此时保底按 0 计算剩余与使用率，避免除零/负数比例。
+      const budgetForPercent = Math.max(effectiveCents, 1)
+      const remainingCents = effectiveCents - spentCents
+      const usedPercent = Math.round((spentCents / budgetForPercent) * 1000) / 10
+      const overBudget = remainingCents < 0
+      const alertLevel = overBudget ? 'exceeded' : (usedPercent >= 80 ? 'warning' : 'ok')
+      return {
+        category: b.category,
+        period: b.period,
+        account: b.account ?? '',
+        rollover: b.rollover === 1,
+        budget_cents: baseCents,
+        budget_yuan: formatCents(baseCents),
+        effective_budget_cents: effectiveCents,
+        effective_budget_yuan: formatCents(effectiveCents),
+        spent_cents: spentCents,
+        spent_yuan: formatCents(spentCents),
+        remaining_cents: remainingCents,
+        remaining_yuan: formatCents(remainingCents),
+        used_percent: usedPercent,
+        over_budget: overBudget,
+        alert_level: alertLevel,
+      }
+    })
+  }
+
+  /** 设置（新增或覆盖）预算：支持月度/年度、按账户、结转。 */
+  setBudget({ category, amountCents, period = 'monthly', account = '', rollover = false }) {
     const cat = this.normalizeCategory('expense', category)
     if (cat === '转账') {
       throw new CashbookError('INVALID_BUDGET_CATEGORY', '转账（含信用卡还款）不计入支出，因此不能对"转账"设置支出预算')
     }
+    if (!['monthly', 'yearly'].includes(period)) {
+      throw new CashbookError('INVALID_PARAM', `预算周期 period 必须是 monthly 或 yearly，收到 "${String(period)}"`)
+    }
     if (!Number.isInteger(amountCents) || amountCents <= 0 || amountCents > MAX_AMOUNT_CENTS) {
       throw new CashbookError('INVALID_AMOUNT', `预算金额必须为正整数分，收到 ${String(amountCents)}`)
     }
-    this.db.prepare(`
-      INSERT INTO budgets (category, period, amount_cents, updated_at)
-      VALUES (?, 'monthly', ?, ?)
-      ON CONFLICT(category, period) DO UPDATE SET amount_cents = excluded.amount_cents, updated_at = excluded.updated_at
-    `).run(cat, amountCents, new Date().toISOString())
-    return { category: cat, period: 'monthly', amount_cents: amountCents, amount_yuan: formatCents(amountCents) }
+    let accName = ''
+    if (account !== undefined && account !== null && String(account).trim() !== '') {
+      accName = this.#resolveActiveAccount(account, '预算账户').name
+    }
+    const roll = rollover ? 1 : 0
+    return this.#tx(() => {
+      const now = new Date().toISOString()
+      this.db.prepare(`
+        INSERT INTO budgets (category, period, account, amount_cents, rollover, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(category, period, account) DO UPDATE SET
+          amount_cents = excluded.amount_cents, rollover = excluded.rollover, updated_at = excluded.updated_at
+      `).run(cat, period, accName, amountCents, roll, now)
+      this.db.prepare(`
+        INSERT INTO budget_history (category, period, account, amount_cents, rollover, action, changed_at)
+        VALUES (?, ?, ?, ?, ?, 'set', ?)
+      `).run(cat, period, accName, amountCents, roll, now)
+      return {
+        category: cat, period, account: accName, rollover: roll === 1,
+        amount_cents: amountCents, amount_yuan: formatCents(amountCents),
+      }
+    })
   }
 
-  /** 列出全部月度预算（不写库）。 */
+  /** 删除一条预算（同样写入变更历史）。 */
+  deleteBudget({ category, period = 'monthly', account = '' }) {
+    const cat = category === '*' ? '*' : this.normalizeCategory('expense', category)
+    if (!['monthly', 'yearly'].includes(period)) {
+      throw new CashbookError('INVALID_PARAM', `预算周期 period 必须是 monthly 或 yearly，收到 "${String(period)}"`)
+    }
+    const accName = account === undefined || account === null ? '' : String(account).trim()
+    return this.#tx(() => {
+      const row = this.db.prepare('SELECT * FROM budgets WHERE category = ? AND period = ? AND account = ?').get(cat, period, accName)
+      if (!row) throw new CashbookError('BUDGET_NOT_FOUND', `找不到预算：${cat} / ${period} / ${accName || '全部账户'}`)
+      this.db.prepare('DELETE FROM budgets WHERE category = ? AND period = ? AND account = ?').run(cat, period, accName)
+      this.db.prepare(`
+        INSERT INTO budget_history (category, period, account, amount_cents, rollover, action, changed_at)
+        VALUES (?, ?, ?, ?, ?, 'delete', ?)
+      `).run(row.category, row.period, row.account, row.amount_cents, row.rollover, new Date().toISOString())
+      return { deleted: true, category: row.category, period: row.period, account: row.account }
+    })
+  }
+
+  /** 列出全部预算（月度/年度、按账户、结转标记）。 */
   listBudgets() {
-    return this.db.prepare('SELECT category, amount_cents FROM budgets ORDER BY category').all()
-      .map((b) => ({ category: b.category, amount_cents: b.amount_cents, amount_yuan: formatCents(b.amount_cents) }))
+    return this.db.prepare('SELECT category, period, account, amount_cents, rollover FROM budgets ORDER BY period, category, account').all()
+      .map((b) => ({
+        category: b.category,
+        period: b.period,
+        account: b.account ?? '',
+        rollover: b.rollover === 1,
+        amount_cents: b.amount_cents,
+        amount_yuan: formatCents(b.amount_cents),
+      }))
+  }
+
+  /** 列出预算变更历史（最近 limit 条，可按分类过滤）。 */
+  listBudgetHistory({ category, limit = 50 } = {}) {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
+      throw new CashbookError('INVALID_LIMIT', `limit 必须是 1~200 之间的整数，收到 ${String(limit)}`)
+    }
+    const params = []
+    let where = ''
+    if (category !== undefined) {
+      const cat = category === '*' ? '*' : this.normalizeCategory('expense', category)
+      where = 'WHERE category = ?'
+      params.push(cat)
+    }
+    return this.db.prepare(`SELECT * FROM budget_history ${where} ORDER BY changed_at DESC, id DESC LIMIT ?`).all(...params, limit)
+      .map((h) => ({
+        id: h.id,
+        category: h.category,
+        period: h.period,
+        account: h.account ?? '',
+        amount_cents: h.amount_cents,
+        amount_yuan: formatCents(h.amount_cents),
+        rollover: h.rollover === 1,
+        action: h.action,
+        changed_at: h.changed_at,
+      }))
   }
 
   // ---------- 定期规则 ----------
@@ -2476,6 +2643,387 @@ export class CashbookStore {
       iou_due: iouDue,
       staged_batches: stagedBatches,
       reminders,
+    }
+  }
+
+  // ---------- 报表、净资产与现金流预测（v0.6.0） ----------
+
+  /** 最近 N 个月的收支趋势（含无交易的月份补 0），按时间升序返回。 */
+  monthlyTrend({ months = 6, endMonth } = {}) {
+    if (!Number.isInteger(months) || months < 1 || months > 24) {
+      throw new CashbookError('INVALID_PARAM', `months 必须是 1~24 之间的整数，收到 ${String(months)}`)
+    }
+    const end = endMonth !== undefined ? (isValidMonth(endMonth), endMonth) : localTodayIso().slice(0, 7)
+    if (!isValidMonth(end)) {
+      throw new CashbookError('INVALID_MONTH', `end_month 格式必须是 YYYY-MM，收到 "${String(endMonth)}"`)
+    }
+    const list = []
+    for (let i = months - 1; i >= 0; i -= 1) list.push(addMonths(end, -i))
+    const first = list[0]
+    const rows = this.db.prepare(`
+      SELECT substr(occurred_on, 1, 7) AS month,
+        COALESCE(SUM(CASE WHEN kind = 'income' THEN amount_cents ELSE 0 END), 0) AS income_cents,
+        COALESCE(SUM(CASE WHEN kind = 'expense' THEN amount_cents ELSE 0 END), 0) AS expense_cents,
+        SUM(CASE WHEN kind = 'expense' THEN 1 ELSE 0 END) AS expense_count,
+        SUM(CASE WHEN kind = 'income' THEN 1 ELSE 0 END) AS income_count
+      FROM transactions
+      WHERE ${ACTIVE} AND source NOT IN ('reconcile', 'iou')
+        AND substr(occurred_on, 1, 7) >= ? AND substr(occurred_on, 1, 7) <= ?
+      GROUP BY month
+    `).all(first, end)
+    const byMonth = new Map(rows.map((r) => [r.month, r]))
+    return list.map((month) => {
+      const r = byMonth.get(month)
+      const income = r?.income_cents ?? 0
+      const expense = r?.expense_cents ?? 0
+      return {
+        month,
+        income_cents: income,
+        income_yuan: formatCents(income),
+        expense_cents: expense,
+        expense_yuan: formatCents(expense),
+        net_cents: income - expense,
+        net_yuan: formatCents(income - expense),
+        expense_count: r?.expense_count ?? 0,
+        income_count: r?.income_count ?? 0,
+      }
+    })
+  }
+
+  /** 某月支出分类占比与环比（对比上一个月；上月无该分类支出时 has_previous=false）。 */
+  categoryBreakdown({ month } = {}) {
+    const target = month ?? localTodayIso().slice(0, 7)
+    if (!isValidMonth(target)) {
+      throw new CashbookError('INVALID_MONTH', `月份 month 格式必须是 YYYY-MM，收到 "${String(month)}"`)
+    }
+    const start = `${target}-01`
+    const y = Number(target.slice(0, 4))
+    const m = Number(target.slice(5, 7))
+    const nextStart = m === 12 ? `${y + 1}-01-01` : `${y}-${String(m + 1).padStart(2, '0')}-01`
+    const prevMonth = addMonths(target, -1)
+    const prevStart = `${prevMonth}-01`
+    const query = (s, e) => this.db.prepare(`
+      SELECT category, SUM(amount_cents) AS total_cents, COUNT(*) AS cnt
+      FROM transactions
+      WHERE ${ACTIVE} AND kind = 'expense' AND source NOT IN ('reconcile', 'iou')
+        AND occurred_on >= ? AND occurred_on < ?
+      GROUP BY category
+    `).all(s, e)
+    const curRows = query(start, nextStart)
+    const prevRows = query(prevStart, start)
+    const prevMap = new Map(prevRows.map((r) => [r.category, r.total_cents]))
+    const totalCents = curRows.reduce((acc, r) => acc + r.total_cents, 0)
+    const categories = curRows
+      .map((r) => {
+        const prev = prevMap.get(r.category) ?? 0
+        const change = r.total_cents - prev
+        return {
+          category: r.category,
+          expense_cents: r.total_cents,
+          expense_yuan: formatCents(r.total_cents),
+          count: r.cnt,
+          share_percent: totalCents > 0 ? Math.round((r.total_cents / totalCents) * 1000) / 10 : 0,
+          prev_expense_cents: prev,
+          prev_expense_yuan: formatCents(prev),
+          change_cents: change,
+          change_yuan: formatCents(change),
+          has_previous: prev > 0,
+          change_percent: prev > 0 ? Math.round((change / prev) * 1000) / 10 : 0,
+        }
+      })
+      .sort((a, b) => b.expense_cents - a.expense_cents || a.category.localeCompare(b.category))
+    return {
+      month: target,
+      expense_cents: totalCents,
+      expense_yuan: formatCents(totalCents),
+      categories,
+    }
+  }
+
+  /** 商户消费排行（按支出金额倒序，默认当月；商户名不脱敏，脱敏由工具层负责）。 */
+  merchantTop({ limit = 10, month, dateFrom, dateTo } = {}) {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+      throw new CashbookError('INVALID_LIMIT', `limit 必须是 1~50 之间的整数，收到 ${String(limit)}`)
+    }
+    let from = dateFrom
+    let to = dateTo
+    if (month !== undefined) {
+      if (!isValidMonth(month)) throw new CashbookError('INVALID_MONTH', `月份 month 格式必须是 YYYY-MM，收到 "${String(month)}"`)
+      const y = Number(month.slice(0, 4))
+      const m = Number(month.slice(5, 7))
+      from = `${month}-01`
+      to = shiftIsoDate(m === 12 ? `${y + 1}-01-01` : `${y}-${String(m + 1).padStart(2, '0')}-01`, -1)
+    } else if (from === undefined && to === undefined) {
+      const cur = localTodayIso().slice(0, 7)
+      from = `${cur}-01`
+      const y = Number(cur.slice(0, 4))
+      const m = Number(cur.slice(5, 7))
+      to = shiftIsoDate(m === 12 ? `${y + 1}-01-01` : `${y}-${String(m + 1).padStart(2, '0')}-01`, -1)
+    }
+    if (from !== undefined) parseIsoDate(from)
+    if (to !== undefined) parseIsoDate(to)
+    const where = [`${ACTIVE}`, "kind = 'expense'", "source NOT IN ('reconcile', 'iou')", "merchant IS NOT NULL", "trim(merchant) != ''"]
+    const params = []
+    if (from !== undefined) { where.push('occurred_on >= ?'); params.push(from) }
+    if (to !== undefined) { where.push('occurred_on <= ?'); params.push(to) }
+    const rows = this.db.prepare(`
+      SELECT merchant, SUM(amount_cents) AS total_cents, COUNT(*) AS cnt
+      FROM transactions WHERE ${where.join(' AND ')}
+      GROUP BY merchant ORDER BY total_cents DESC, merchant ASC LIMIT ?
+    `).all(...params, limit)
+    return {
+      date_from: from ?? '',
+      date_to: to ?? '',
+      items: rows.map((r) => ({
+        merchant: r.merchant,
+        expense_cents: r.total_cents,
+        expense_yuan: formatCents(r.total_cents),
+        count: r.cnt,
+      })),
+    }
+  }
+
+  /** 某日期时点的净资产（全部账户：正余额计入资产、负余额绝对值计入负债）。 */
+  #netWorthAt(dateIso) {
+    const accounts = this.db.prepare('SELECT id FROM accounts').all()
+    let assets = 0
+    let debts = 0
+    for (const a of accounts) {
+      const bal = this.#balanceAsOf(a.id, dateIso)
+      if (bal >= 0) assets += bal
+      else debts += -bal
+    }
+    return {
+      date: dateIso,
+      net_worth_cents: assets - debts,
+      net_worth_yuan: formatCents(assets - debts),
+      assets_cents: assets,
+      assets_yuan: formatCents(assets),
+      debts_cents: debts,
+      debts_yuan: formatCents(debts),
+    }
+  }
+
+  /** 最近 N 个月末的净资产曲线（当月取今天，历史月份取月末最后一天）。 */
+  netWorthSeries({ months = 6, endMonth } = {}) {
+    if (!Number.isInteger(months) || months < 1 || months > 24) {
+      throw new CashbookError('INVALID_PARAM', `months 必须是 1~24 之间的整数，收到 ${String(months)}`)
+    }
+    const end = endMonth !== undefined ? endMonth : localTodayIso().slice(0, 7)
+    if (!isValidMonth(end)) {
+      throw new CashbookError('INVALID_MONTH', `end_month 格式必须是 YYYY-MM，收到 "${String(endMonth)}"`)
+    }
+    const today = localTodayIso()
+    const currentMonth = today.slice(0, 7)
+    const list = []
+    for (let i = months - 1; i >= 0; i -= 1) list.push(addMonths(end, -i))
+    return list.map((month) => {
+      const y = Number(month.slice(0, 4))
+      const m = Number(month.slice(5, 7))
+      const date = month === currentMonth ? today : dayInMonthIso(y, m, daysInMonth(y, m))
+      return { month, ...this.#netWorthAt(date) }
+    })
+  }
+
+  /** 年度报告数据（供看板/导出使用）：12 个月趋势、分类、商户 Top20、年末净资产、预算与变更历史。 */
+  annualReport({ year } = {}) {
+    const y = Number(year)
+    if (!Number.isInteger(y) || y < 2000 || y > 2100) {
+      throw new CashbookError('INVALID_PARAM', `year 必须是 2000~2100 之间的整数，收到 ${String(year)}`)
+    }
+    const yearStart = `${y}-01-01`
+    const nextYearStart = `${y + 1}-01-01`
+    const series = this.monthlyTrend({ months: 12, endMonth: `${y}-12` })
+    const totals = series.reduce((acc, m) => {
+      acc.income_cents += m.income_cents
+      acc.expense_cents += m.expense_cents
+      acc.expense_count += m.expense_count
+      acc.income_count += m.income_count
+      return acc
+    }, { income_cents: 0, expense_cents: 0, expense_count: 0, income_count: 0 })
+    const catRows = this.db.prepare(`
+      SELECT category, SUM(amount_cents) AS total_cents, COUNT(*) AS cnt
+      FROM transactions
+      WHERE ${ACTIVE} AND kind = 'expense' AND source NOT IN ('reconcile', 'iou')
+        AND occurred_on >= ? AND occurred_on < ?
+      GROUP BY category ORDER BY total_cents DESC, category ASC
+    `).all(yearStart, nextYearStart)
+    const categories = catRows.map((r) => ({
+      category: r.category,
+      expense_cents: r.total_cents,
+      expense_yuan: formatCents(r.total_cents),
+      count: r.cnt,
+      share_percent: totals.expense_cents > 0 ? Math.round((r.total_cents / totals.expense_cents) * 1000) / 10 : 0,
+    }))
+    const merchants = this.merchantTop({ limit: 20, dateFrom: yearStart, dateTo: `${y}-12-31` })
+    const netWorth = this.#netWorthAt(`${y}-12-31`)
+    const budgetHistory = this.db.prepare(
+      "SELECT * FROM budget_history WHERE substr(changed_at, 1, 4) = ? ORDER BY changed_at ASC, id ASC",
+    ).all(String(y)).map((h) => ({
+      id: h.id,
+      category: h.category,
+      period: h.period,
+      account: h.account ?? '',
+      amount_cents: h.amount_cents,
+      amount_yuan: formatCents(h.amount_cents),
+      rollover: h.rollover === 1,
+      action: h.action,
+      changed_at: h.changed_at,
+    }))
+    return {
+      year: y,
+      generated_at: new Date().toISOString(),
+      months: series,
+      totals: {
+        income_cents: totals.income_cents,
+        income_yuan: formatCents(totals.income_cents),
+        expense_cents: totals.expense_cents,
+        expense_yuan: formatCents(totals.expense_cents),
+        net_cents: totals.income_cents - totals.expense_cents,
+        net_yuan: formatCents(totals.income_cents - totals.expense_cents),
+        expense_count: totals.expense_count,
+        income_count: totals.income_count,
+      },
+      categories,
+      top_merchants: merchants.items,
+      net_worth: netWorth,
+      budgets: this.listBudgets(),
+      budget_history: budgetHistory,
+    }
+  }
+
+  /**
+   * 现金流预测（v0.6.0）：从今天起未来 N 天“流动资金（非信用账户）”余额逐日推演。
+   * 纳入：定期规则（只算对非信用账户的影响；信用卡消费不影响流动资金，信用卡还款日按当前欠款计一次流出）、
+   * 信用卡还款日（按当前欠款估计）、当月剩余预算按天均匀摊平（优先总预算 '*'，否则各分类预算剩余之和）。
+   */
+  forecast({ days = 30, fromDateIso } = {}) {
+    if (!Number.isInteger(days) || days < 1 || days > 90) {
+      throw new CashbookError('INVALID_DAYS', `days 必须是 1~90 之间的整数，收到 ${String(days)}`)
+    }
+    const today = fromDateIso !== undefined ? (parseIsoDate(fromDateIso), fromDateIso) : localTodayIso()
+    const endDate = shiftIsoDate(today, days)
+    const month = today.slice(0, 7)
+    const todayDay = Number(today.slice(8, 10))
+
+    const accounts = this.db.prepare('SELECT id, name, type, due_day FROM accounts WHERE archived = 0').all()
+    const liquidNames = new Set(accounts.filter((a) => a.type !== 'credit').map((a) => a.name))
+    let startingCents = 0
+    for (const a of accounts) {
+      if (a.type !== 'credit') startingCents += this.#balanceOf(a.id).balance_cents
+    }
+
+    const events = []
+    const pushEvent = (date, type, title, account, amountCents, direction) => {
+      if (amountCents <= 0) return
+      events.push({
+        date, type, title, account,
+        amount_cents: amountCents,
+        amount_yuan: formatCents(amountCents),
+        direction,
+      })
+    }
+
+    // 1) 定期规则：把窗口内每个到期日展开成对流动资金的影响。
+    const lastY = Number(endDate.slice(0, 4))
+    const lastM = Number(endDate.slice(5, 7))
+    for (const rule of this.listRecurringRules()) {
+      let cursor = month
+      while (cmpMonth(cursor, `${lastY}-${String(lastM).padStart(2, '0')}`) <= 0) {
+        const cy = Number(cursor.slice(0, 4))
+        const cm = Number(cursor.slice(5, 7))
+        const date = dayInMonthIso(cy, cm, rule.day_of_month)
+        cursor = addMonths(cursor, 1)
+        if (date < today || date > endDate) continue
+        if (rule.kind === 'expense') {
+          if (liquidNames.has(rule.account)) pushEvent(date, 'recurring', rule.title, rule.account, rule.amount_cents, 'out')
+        } else if (rule.kind === 'income') {
+          if (liquidNames.has(rule.account)) pushEvent(date, 'recurring', rule.title, rule.account, rule.amount_cents, 'in')
+        } else {
+          if (liquidNames.has(rule.from_account)) pushEvent(date, 'recurring', rule.title, rule.from_account, rule.amount_cents, 'out')
+          if (liquidNames.has(rule.to_account)) pushEvent(date, 'recurring', rule.title, rule.to_account, rule.amount_cents, 'in')
+        }
+      }
+    }
+
+    // 2) 信用卡还款日：按当前欠款估计一次流出（还款日 ≤ 账单日时还款日落在次月，这里用“下一次 due_day”近似）。
+    for (const a of accounts) {
+      if (a.type !== 'credit' || a.due_day === null || a.due_day === undefined) continue
+      const bal = this.#balanceOf(a.id).balance_cents
+      const debt = bal < 0 ? -bal : 0
+      if (debt <= 0) continue
+      let dueMonth = month
+      let dueDate = dayInMonthIso(Number(month.slice(0, 4)), Number(month.slice(5, 7)), a.due_day)
+      if (dueDate < today) {
+        dueMonth = addMonths(month, 1)
+        dueDate = dayInMonthIso(Number(dueMonth.slice(0, 4)), Number(dueMonth.slice(5, 7)), a.due_day)
+      }
+      if (dueDate <= endDate) pushEvent(dueDate, 'credit_repayment', `${a.name} 还款`, a.name, debt, 'out')
+    }
+
+    // 3) 当月剩余预算按天摊平（只算月度预算；优先总预算 '*'，否则汇总各分类预算剩余）。
+    const monthSummary = this.summary({ month })
+    const monthlyBudgets = monthSummary.budgets.filter((b) => b.period === 'monthly')
+    const totalBudget = monthlyBudgets.find((b) => b.category === '*' && !b.account)
+    let remainingBudget = 0
+    if (totalBudget) remainingBudget = Math.max(totalBudget.remaining_cents, 0)
+    else remainingBudget = monthlyBudgets.filter((b) => b.category !== '*').reduce((acc, b) => acc + Math.max(b.remaining_cents, 0), 0)
+    const daysInThisMonth = daysInMonth(Number(month.slice(0, 4)), Number(month.slice(5, 7)))
+    const remainingDaysInMonth = Math.max(daysInThisMonth - todayDay + 1, 0)
+    const dailyBurn = remainingDaysInMonth > 0 && remainingBudget > 0 ? Math.round(remainingBudget / remainingDaysInMonth) : 0
+
+    // 逐日推演：先聚合当日事件净额，再叠加预算消耗。
+    const deltaByDate = new Map()
+    for (const e of events) {
+      const signed = e.direction === 'in' ? e.amount_cents : -e.amount_cents
+      deltaByDate.set(e.date, (deltaByDate.get(e.date) ?? 0) + signed)
+    }
+    const daily = []
+    let balance = startingCents
+    let budgetLeft = remainingBudget
+    const monthEnd = dayInMonthIso(Number(month.slice(0, 4)), Number(month.slice(5, 7)), daysInThisMonth)
+    for (let offset = 0; offset <= days; offset += 1) {
+      const date = shiftIsoDate(today, offset)
+      let delta = deltaByDate.get(date) ?? 0
+      if (date <= monthEnd && budgetLeft > 0 && dailyBurn > 0) {
+        const burn = Math.min(dailyBurn, budgetLeft)
+        delta -= burn
+        budgetLeft -= burn
+      }
+      balance += delta
+      daily.push({ date, balance_cents: balance, balance_yuan: formatCents(balance) })
+    }
+    const lowest = daily.reduce((min, d) => (d.balance_cents < min.balance_cents ? d : min), daily[0])
+    const incomeEvents = events.filter((e) => e.direction === 'in').sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
+    const nextIncomeDate = incomeEvents[0]?.date ?? ''
+    let beforeIncome = null
+    if (nextIncomeDate) {
+      for (const d of daily) {
+        if (d.date >= nextIncomeDate) break
+        if (!beforeIncome || d.balance_cents < beforeIncome.balance_cents) beforeIncome = d
+      }
+    }
+    events.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
+    return {
+      from: today,
+      days,
+      starting_liquid_cents: startingCents,
+      starting_liquid_yuan: formatCents(startingCents),
+      ending_balance_cents: balance,
+      ending_balance_yuan: formatCents(balance),
+      lowest_balance_cents: lowest.balance_cents,
+      lowest_balance_yuan: lowest.balance_yuan,
+      lowest_date: lowest.date,
+      next_income_date: nextIncomeDate,
+      lowest_before_next_income_cents: beforeIncome ? beforeIncome.balance_cents : 0,
+      lowest_before_next_income_yuan: beforeIncome ? beforeIncome.balance_yuan : '0.00',
+      lowest_before_next_income_date: beforeIncome ? beforeIncome.date : '',
+      budget_burn_cents: remainingBudget,
+      budget_burn_yuan: formatCents(remainingBudget),
+      budget_daily_burn_cents: dailyBurn,
+      budget_daily_burn_yuan: formatCents(dailyBurn),
+      events,
+      daily,
     }
   }
 

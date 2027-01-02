@@ -53,6 +53,14 @@ window.__ModuleLoader__.load({
       return `${u.pathname}${u.search}`
     }
 
+    /** 月份加减：'2027-01' + 1 → '2027-02'（纯 UTC 计算，避免本地时区跨月误差）。 */
+    function shiftMonth(ym, delta) {
+      const y = Number(ym.slice(0, 4))
+      const m = Number(ym.slice(5, 7)) - 1 + delta
+      const d = new Date(Date.UTC(y, m, 1))
+      return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`
+    }
+
     // 通用样式片段（用中性半透明灰做背景与边框 + opacity 弱化次要文字，深浅色主题都能看清）
     const S = {
       page: {
@@ -183,11 +191,14 @@ window.__ModuleLoader__.load({
      */
     function OverviewPanel() {
       const [state, setState] = React.useState({ loading: true, error: '', data: null })
+      // 当前查看的月份（'' 表示跟随本月；切换后向接口传 ?month=YYYY-MM）
+      const [viewMonth, setViewMonth] = React.useState('')
 
       const load = React.useCallback(() => {
         setState((prev) => ({ ...prev, loading: true, error: '' }))
         let cancelled = false
-        fetch(apiUrl(API_PATH), { method: 'GET', credentials: 'same-origin', cache: 'no-store' })
+        const qs = viewMonth ? `?month=${encodeURIComponent(viewMonth)}&months=6` : '?months=6'
+        fetch(apiUrl(API_PATH) + qs, { method: 'GET', credentials: 'same-origin', cache: 'no-store' })
           .then(async (res) => {
             if (!res.ok) {
               const msg = res.status === 401 || res.status === 403
@@ -204,7 +215,7 @@ window.__ModuleLoader__.load({
             if (!cancelled) setState({ loading: false, error: String(err?.message || err), data: null })
           })
         return () => { cancelled = true }
-      }, [])
+      }, [viewMonth])
 
       React.useEffect(() => load(), [load])
 
@@ -521,16 +532,25 @@ window.__ModuleLoader__.load({
                 { style: S.card },
                 budgets.map((b) => {
                   const pct = Math.max(0, Math.min(100, b.used_percent || 0))
-                  const barColor = b.over_budget ? '#ef4444' : '#5B7CFF'
+                  const barColor = b.over_budget ? '#ef4444' : (b.alert_level === 'warning' ? '#f59e0b' : '#5B7CFF')
+                  const periodZh = b.period === 'yearly' ? '年度' : '月度'
+                  const name = b.category === '*' ? '全部支出总预算' : `${b.category}预算`
+                  const scope = b.account ? ` · 仅 ${b.account}` : ''
                   return h(
                     'div',
-                    { key: b.category, style: { marginBottom: 12 } },
+                    { key: `${b.category}-${b.period}-${b.account || ''}`, style: { marginBottom: 12 } },
                     h(
                       'div',
-                      { style: { display: 'flex', justifyContent: 'space-between', fontSize: '13px' } },
-                      h('span', null, b.category === '*' ? '全部支出总预算' : `${b.category}预算`),
+                      { style: { display: 'flex', justifyContent: 'space-between', fontSize: '13px', gap: 8, flexWrap: 'wrap' } },
+                      h('span', null,
+                        `${periodZh}${name}${scope}${b.rollover ? '（结转）' : ''}`,
+                        b.alert_level === 'exceeded'
+                          ? h('span', { style: { ...S.badge, background: 'rgba(239,68,68,0.14)', color: '#ef4444' } }, '超支')
+                          : (b.alert_level === 'warning'
+                            ? h('span', { style: { ...S.badge, background: 'rgba(245,158,11,0.16)', color: '#d97706' } }, '≥80%')
+                            : null)),
                       h('span', { style: b.over_budget ? { color: '#ef4444' } : {} },
-                        `已用 ¥${fmtCents(b.spent_cents)} / ¥${fmtCents(b.budget_cents)}（${b.used_percent}%）`),
+                        `已用 ¥${fmtCents(b.spent_cents)} / ¥${fmtCents(b.effective_budget_cents ?? b.budget_cents)}（${b.used_percent}%）`),
                     ),
                     h('div', { style: S.progressTrack },
                       h('div', { style: { width: `${pct}%`, height: '100%', background: barColor, borderRadius: 999 } })),
@@ -584,6 +604,112 @@ window.__ModuleLoader__.load({
                 ),
               ),
             )
+          : null,
+
+        // 月份切换条
+        data
+          ? h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 16 } },
+              h('button', { type: 'button', style: S.button, onClick: () => setViewMonth(shiftMonth(data.month, -1)) }, '← 上月'),
+              h('span', { style: { fontWeight: 600, minWidth: 80, textAlign: 'center' } }, data.month),
+              h('button', { type: 'button', style: S.button, onClick: () => setViewMonth(shiftMonth(data.month, 1)) }, '下月 →'),
+              viewMonth && viewMonth !== data.current_month
+                ? h('button', { type: 'button', style: S.button, onClick: () => setViewMonth('') }, '回到本月')
+                : null,
+              h('span', { style: S.muted }, `当前月 ${data.current_month} · 趋势/净资产展示截至 ${data.month} 的近 6 个月`))
+          : null,
+
+        // 现金流预测（未来 30 天）
+        data && data.forecast
+          ? h('div', { style: { ...S.card, marginBottom: 18 } },
+              h('div', { style: { fontWeight: 600, marginBottom: 6 } }, `现金流预测（未来 ${data.forecast.days} 天，仅非信用账户）`),
+              h('div', { style: S.muted },
+                `起始 ¥${fmtCents(data.forecast.starting_liquid_cents)} → 期末 ¥${fmtCents(data.forecast.ending_balance_cents)} · 期间最低 ¥${fmtCents(data.forecast.lowest_balance_cents)}（${data.forecast.lowest_date}）`),
+              data.forecast.lowest_balance_cents < 0
+                ? h('div', { style: { color: '#ef4444', fontWeight: 600, marginTop: 4 } }, '预测期内余额会变成负数，可能出现资金缺口')
+                : null,
+              data.forecast.next_income_date
+                ? h('div', { style: S.muted }, `下次收入到账 ${data.forecast.next_income_date}，到账前最低 ¥${fmtCents(data.forecast.lowest_before_next_income_cents)}${data.forecast.lowest_before_next_income_date ? `（${data.forecast.lowest_before_next_income_date}）` : ''}`)
+                : null,
+              data.forecast.events.length > 0
+                ? h('div', { style: { ...S.muted, marginTop: 6 } },
+                    data.forecast.events.slice(0, 6).map((e, i) =>
+                      h('div', { key: i }, `${e.date} ${e.direction === 'in' ? '流入' : '流出'} ¥${fmtCents(e.amount_cents)} · ${e.title}${e.account ? `（${e.account}）` : ''}`)))
+                : null)
+          : null,
+
+        // 收支趋势（最近 6 个月柱状图）
+        data && Array.isArray(data.trend) && data.trend.length > 0
+          ? h('div', null,
+              h('h2', { style: S.sectionTitle }, '收支趋势（近 6 个月）'),
+              h('div', { style: S.card },
+                (() => {
+                  const maxVal = Math.max(1, ...data.trend.map((m) => Math.max(m.income_cents, m.expense_cents)))
+                  return h('div', { style: { display: 'flex', alignItems: 'flex-end', gap: 14, height: 150, paddingTop: 8 } },
+                    data.trend.map((m) =>
+                      h('div', { key: m.month, style: { flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 4 } },
+                        h('div', { style: { display: 'flex', alignItems: 'flex-end', gap: 4, height: 100 } },
+                          h('div', { title: `收入 ¥${fmtCents(m.income_cents)}`, style: { width: 14, height: Math.max(2, Math.round((m.income_cents / maxVal) * 100)), background: '#22c55e', borderRadius: '3px 3px 0 0' } }),
+                          h('div', { title: `支出 ¥${fmtCents(m.expense_cents)}`, style: { width: 14, height: Math.max(2, Math.round((m.expense_cents / maxVal) * 100)), background: '#ef4444', borderRadius: '3px 3px 0 0' } })),
+                        h('div', { style: S.muted }, m.month.slice(5)),
+                        h('div', { style: { fontSize: 11, opacity: 0.65 } }, `收${Math.round(m.income_cents / 100)} 支${Math.round(m.expense_cents / 100)}`))))
+                })()))
+          : null,
+
+        // 分类占比与环比
+        data && Array.isArray(data.categories) && data.categories.length > 0
+          ? h('div', null,
+              h('h2', { style: S.sectionTitle }, `${data.month} 分类占比与环比`),
+              h('div', { style: S.card },
+                data.categories.slice(0, 8).map((c) =>
+                  h('div', { key: c.category, style: S.row },
+                    h('div', null,
+                      h('div', { style: { fontWeight: 550 } }, c.category),
+                      h('div', { style: S.muted }, `${c.count} 笔 · 占比 ${c.share_percent}%`)),
+                    h('div', { style: { textAlign: 'right' } },
+                      h('div', { style: { fontWeight: 650 } }, `¥${fmtCents(c.expense_cents)}`),
+                      c.has_previous
+                        ? h('div', { style: { ...S.muted, color: c.change_cents > 0 ? '#ef4444' : c.change_cents < 0 ? '#22c55e' : undefined } },
+                            `环比 ${c.change_percent > 0 ? '+' : ''}${c.change_percent}%`)
+                        : h('div', { style: S.muted }, '上月无基数'))))))
+          : null,
+
+        // 净资产曲线
+        data && Array.isArray(data.net_worth) && data.net_worth.length > 1
+          ? h('div', null,
+              h('h2', { style: S.sectionTitle }, '净资产曲线（近 6 个月末）'),
+              h('div', { style: S.card },
+                (() => {
+                  const vals = data.net_worth.map((n) => n.net_worth_cents)
+                  const min = Math.min(...vals)
+                  const max = Math.max(...vals)
+                  const span = Math.max(1, max - min)
+                  const W = 600
+                  const H = 110
+                  const pad = 10
+                  const pts = data.net_worth.map((n, i) => {
+                    const x = pad + (i * (W - pad * 2)) / Math.max(1, data.net_worth.length - 1)
+                    const y = H - pad - ((n.net_worth_cents - min) / span) * (H - pad * 2)
+                    return `${Math.round(x)},${Math.round(y)}`
+                  }).join(' ')
+                  return h('div', null,
+                    h('svg', { viewBox: `0 0 ${W} ${H}`, style: { width: '100%', height: 120, display: 'block' } },
+                      h('polyline', { points: pts, fill: 'none', stroke: '#4D6BFE', strokeWidth: 3, strokeLinecap: 'round', strokeLinejoin: 'round' })),
+                    h('div', { style: { display: 'flex', justifyContent: 'space-between', marginTop: 4 } },
+                      data.net_worth.map((n) => h('div', { key: n.month, style: { ...S.muted, fontSize: 11, textAlign: 'center' } },
+                        h('div', null, n.month.slice(5)),
+                        h('div', null, `¥${Math.round(n.net_worth_cents / 100)}`)))))
+                })()))
+          : null,
+
+        // 商户 Top 5
+        data && Array.isArray(data.top_merchants) && data.top_merchants.length > 0
+          ? h('div', null,
+              h('h2', { style: S.sectionTitle }, `${data.month} 商户消费 Top ${data.top_merchants.length}`),
+              h('div', { style: S.card },
+                data.top_merchants.map((m) =>
+                  h('div', { key: m.merchant, style: S.row },
+                    h('span', null, `${m.merchant}（${m.count} 笔）`),
+                    h('span', { style: { fontWeight: 650 } }, `¥${fmtCents(m.expense_cents)}`)))))
           : null,
 
         // 定期记账规则（启用中）

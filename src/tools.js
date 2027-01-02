@@ -24,6 +24,7 @@ import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
 import { ACCOUNT_TYPES, TX_SOURCES, CashbookStore } from './store.js'
 import { CashbookError, parseYuanToCents, formatCents, localTodayIso } from './money.js'
 import { parseBillBuffer, IMPORT_LIMITS } from './import.js'
+import { buildAnnualWorkbook, buildAnnualHtml } from './report.js'
 
 /** 构造符合规范的显式 object schema 节点（统一声明 additionalProperties: false，拒绝模型乱塞多余字段）。 */
 function obj(properties, additionalProperties = false) {
@@ -279,9 +280,9 @@ const SOURCE_LABELS_EN = {
  */
 export function needsApproval(toolName, args = {}) {
   if (toolName === 'cashbook_record' || toolName === 'cashbook_manage_account') return true
-  // 与 cashbook_recurring / cashbook_category / cashbook_import 保持一致：只有明确传 list 才免审批。
-  // 用 !== 'list' 而不是 === 'set'：万一模型漏传 action，宁可多问一次也不能静默写入预算。
-  if (toolName === 'cashbook_budget') return args?.action !== 'list'
+  // 与 cashbook_recurring / cashbook_category / cashbook_import 保持一致：只有明确传只读 action 才免审批。
+  // list / history 为只读；set / delete 及漏传 action 都需审批（fail-closed）。
+  if (toolName === 'cashbook_budget') return args?.action !== 'list' && args?.action !== 'history'
   if (toolName === 'cashbook_edit_record') return true
   if (toolName === 'cashbook_reconcile') return true
   // 定期规则：只有 list 是只读；add / update / delete / sync（会真实生成交易）都必须审批。
@@ -301,6 +302,8 @@ export function needsApproval(toolName, args = {}) {
   if (toolName === 'cashbook_iou') return args?.action !== 'list'
   // 月度结账：list 只读；close / reopen 及漏传 action 均需审批。
   if (toolName === 'cashbook_close') return args?.action !== 'list'
+  // 报表：overview 只读；export（写文件）及漏传 action 均需审批。
+  if (toolName === 'cashbook_report') return args?.action !== 'overview'
   return false
 }
 
@@ -330,8 +333,19 @@ export function buildApprovalPrompt(toolName, args = {}) {
     enText = `Cashbook ${args.action === 'create' ? 'create' : 'update'} account "${args.name ?? '?'}". Proceed?`
   } else if (toolName === 'cashbook_budget') {
     const cat = args.category === '*' ? '全部支出总预算' : `分类「${args.category ?? '?'}」`
-    zhText = `肥鱼钱包设置月度预算：${cat} 设为 ¥${args.amount ?? '?'}。是否保存？`
-    enText = `Cashbook set monthly budget: ${args.category} = CNY ${args.amount ?? '?'}. Save?`
+    const periodZh = args.period === 'yearly' ? '年度' : '月度'
+    const accPart = args.account ? `（账户「${args.account}」）` : ''
+    const rollPart = args.rollover ? '，开启结转' : ''
+    if (args.action === 'delete') {
+      zhText = `肥鱼钱包删除预算：${periodZh}${cat}${accPart}。是否删除？`
+      enText = `Cashbook delete ${args.period ?? 'monthly'} budget: ${args.category ?? '?'}${args.account ? ` (${args.account})` : ''}. Proceed?`
+    } else {
+      zhText = `肥鱼钱包设置${periodZh}预算：${cat}${accPart} 设为 ¥${args.amount ?? '?'}${rollPart}。是否保存？`
+      enText = `Cashbook set ${args.period ?? 'monthly'} budget: ${args.category}${args.account ? ` (${args.account})` : ''} = CNY ${args.amount ?? '?'}${args.rollover ? ', rollover on' : ''}. Save?`
+    }
+  } else if (toolName === 'cashbook_report') {
+    zhText = `肥鱼钱包导出年度报告：${args.year ?? '今年'} 年，格式 ${String(args.format ?? 'xlsx').toUpperCase()}，写入文件 ${args.path ?? '?'}（包含完整商户名与预算记录）。是否允许写入？`
+    enText = `Cashbook export ${args.year ?? 'this year'} annual report as ${String(args.format ?? 'xlsx').toUpperCase()} to ${args.path ?? '?'}. Allow writing this file?`
   } else if (toolName === 'cashbook_edit_record') {
     const idShort = String(args.id ?? '?').slice(0, 8)
     if (args.action === 'void') {
@@ -725,14 +739,20 @@ export function buildCashbookTools(store) {
   const budgetTool = defineTool({
     name: 'cashbook_budget',
     description: [
-      '肥鱼钱包：查询或设置月度支出预算。',
-      'action="list"（只读，免审批）：列出当前所有预算；action="set"（写操作，需用户审批）：设置某分类的每月预算金额。',
-      '分类名传 "*" 表示“当月全部支出总预算”；转账分类不可设预算。',
-    ].join(''),
+      '肥鱼钱包：查询、设置、删除月度/年度支出预算，并查看预算变更历史。',
+      'action="list" / "history"（只读，免审批）：列出当前预算 / 查看预算变更历史。',
+      'action="set"（写操作，需用户审批）：设置预算；支持 period="monthly"（默认）或 "yearly"，account 指定仅统计某账户（省略=全部账户），rollover=true 开启结转（上月/上年剩余结转到下期）。',
+      'action="delete"（写操作，需用户审批）：删除一条预算（同样写入变更历史）。',
+      '分类名传 "*" 表示总预算；转账分类不可设预算。执行进度（含 80% 预警/超支）在 cashbook_summary 的 budgets 中返回。',
+    ].join('\n'),
     parameters: {
-      action: { type: 'string', enum: ['list', 'set'], required: true, description: 'list 查看预算列表；set 设置预算' },
-      category: optStr('预算分类名（如 餐饮、交通）；设总预算传 "*"。action 为 set 时必填'),
-      amount: optStr('月度预算金额（元字符串，如 "1500.00"），action 为 set 时必填'),
+      action: { type: 'string', enum: ['list', 'set', 'delete', 'history'], required: true, description: 'list 查看预算；set 设置；delete 删除；history 查看变更历史' },
+      category: optStr('预算分类名（如 餐饮、交通）；总预算传 "*"。set / delete 时必填'),
+      amount: optStr('预算金额（元字符串，如 "1500.00"），action 为 set 时必填'),
+      period: optStr('预算周期：monthly（月度，默认）或 yearly（年度）', { enum: ['monthly', 'yearly'] }),
+      account: optStr('可选：只统计该账户的支出（省略表示全部账户）'),
+      rollover: optBool('仅 set：是否开启结转（上月/上年剩余结转到下期），默认 false'),
+      limit: optInt('仅 history：返回最近多少条，1~200，默认 50'),
     },
     output: {
       schema: obj({
@@ -742,29 +762,85 @@ export function buildCashbookTools(store) {
           required: true,
           items: obj({
             category: { type: 'string', required: true },
+            period: { type: 'string', enum: ['monthly', 'yearly'], required: true },
+            account: { type: 'string', required: true },
+            rollover: { type: 'boolean', required: true },
             amount_cents: { type: 'integer', required: true },
             amount_yuan: { type: 'string', required: true },
           }),
         },
+        history: {
+          type: 'array',
+          required: true,
+          items: obj({
+            id: { type: 'integer', required: true },
+            category: { type: 'string', required: true },
+            period: { type: 'string', required: true },
+            account: { type: 'string', required: true },
+            amount_cents: { type: 'integer', required: true },
+            amount_yuan: { type: 'string', required: true },
+            rollover: { type: 'boolean', required: true },
+            action: { type: 'string', enum: ['set', 'delete'], required: true },
+            changed_at: { type: 'string', required: true },
+          }),
+        },
       }),
       render: (_args, value) => {
-        if (value.budgets.length === 0) {
-          return [{ type: 'text', text: '当前还没有设置任何月度预算。可以用 action="set"（category 填具体分类或 "*" 总预算）来设置。' }]
+        const lines = []
+        if (value.action === 'history') {
+          if (value.history.length === 0) lines.push('还没有预算变更历史。')
+          else {
+            lines.push('预算变更历史（最近在前）：')
+            for (const h of value.history) {
+              lines.push(`- ${h.changed_at} ${h.action === 'set' ? '设置' : '删除'} ${h.period === 'yearly' ? '年度' : '月度'} ${h.category === '*' ? '全部支出总预算' : h.category}${h.account ? `（账户 ${h.account}）` : ''}：¥${h.amount_yuan}${h.rollover ? '（结转）' : ''}`)
+            }
+          }
         }
-        const lines = value.budgets.map((b) => `- ${b.category === '*' ? '全部支出总预算' : b.category}：每月 ¥${b.amount_yuan}`)
-        return [{ type: 'text', text: `当前月度预算列表：\n${lines.join('\n')}` }]
+        if (value.budgets.length === 0) {
+          lines.push('当前还没有设置任何预算。可以用 action="set"（category 填具体分类或 "*" 总预算，可指定 period/account/rollover）来设置。')
+        } else {
+          lines.push(`当前预算列表（${value.budgets.length} 条）：`)
+          for (const b of value.budgets) {
+            const periodZh = b.period === 'yearly' ? '年度' : '月度'
+            const name = b.category === '*' ? '全部支出总预算' : b.category
+            lines.push(`- ${periodZh} ${name}${b.account ? `（仅账户 ${b.account}）` : ''}：¥${b.amount_yuan}${b.rollover ? '（开启结转）' : ''}`)
+          }
+        }
+        return [{ type: 'text', text: lines.join('\n') }]
       },
     },
     async execute(args) {
+      const budgets = async () => callCore(() => store.listBudgets())
       if (args.action === 'list') {
-        return { action: 'list', budgets: await callCore(() => store.listBudgets()) }
+        return { action: 'list', budgets: await budgets(), history: [] }
       }
-      if (args.category === undefined || args.amount === undefined) {
+      if (args.action === 'history') {
+        const history = await callCore(() => store.listBudgetHistory({ category: args.category, limit: args.limit ?? 50 }))
+        return { action: 'history', budgets: await budgets(), history }
+      }
+      if (args.category === undefined) {
+        throw new ToolArgsError([`action 为 "${args.action}" 时必须提供 category（分类名或 "*"）`])
+      }
+      if (args.action === 'delete') {
+        await callCore(() => store.deleteBudget({
+          category: args.category,
+          period: args.period ?? 'monthly',
+          account: args.account ?? '',
+        }))
+        return { action: 'delete', budgets: await budgets(), history: [] }
+      }
+      if (args.amount === undefined) {
         throw new ToolArgsError(['action 为 "set" 时，必须同时提供 category（分类名或 "*"）和 amount（元字符串）'])
       }
       const amountCents = await callCore(() => parseYuanToCents(args.amount))
-      await callCore(() => store.setBudget({ category: args.category, amountCents }))
-      return { action: 'set', budgets: await callCore(() => store.listBudgets()) }
+      await callCore(() => store.setBudget({
+        category: args.category,
+        amountCents,
+        period: args.period ?? 'monthly',
+        account: args.account ?? '',
+        rollover: args.rollover === true,
+      }))
+      return { action: 'set', budgets: await budgets(), history: [] }
     },
   })
 
@@ -2019,6 +2095,251 @@ export function buildCashbookTools(store) {
     },
   })
 
+  // ---------- v0.6.0 新增：现金流预测 / 报表与年度报告导出 ----------
+
+  const forecastTool = defineTool({
+    name: 'cashbook_forecast',
+    description: [
+      '肥鱼钱包（只读）：现金流预测。从今天起未来 N 天（1~90，默认 30）推演“流动资金（非信用账户）”逐日余额。',
+      '纳入：定期规则（只统计对非信用账户的收支影响）、信用卡还款日（按当前欠款估计一次流出）、当月剩余预算按天摊平。',
+      '返回最低余额出现日期与金额、下次收入到账日及到账前最低余额、全部事件与逐日余额曲线，适合回答“下月 10 号工资到账前会不会不够花”。',
+    ].join('\n'),
+    parameters: {
+      days: optInt('预测天数，1~90 的整数，默认 30'),
+    },
+    output: {
+      schema: obj({
+        from: { type: 'string', required: true },
+        days: { type: 'integer', required: true },
+        starting_liquid_cents: { type: 'integer', required: true },
+        starting_liquid_yuan: { type: 'string', required: true },
+        ending_balance_cents: { type: 'integer', required: true },
+        ending_balance_yuan: { type: 'string', required: true },
+        lowest_balance_cents: { type: 'integer', required: true },
+        lowest_balance_yuan: { type: 'string', required: true },
+        lowest_date: { type: 'string', required: true },
+        next_income_date: { type: 'string', required: true },
+        lowest_before_next_income_cents: { type: 'integer', required: true },
+        lowest_before_next_income_yuan: { type: 'string', required: true },
+        lowest_before_next_income_date: { type: 'string', required: true },
+        budget_burn_cents: { type: 'integer', required: true },
+        budget_burn_yuan: { type: 'string', required: true },
+        budget_daily_burn_cents: { type: 'integer', required: true },
+        budget_daily_burn_yuan: { type: 'string', required: true },
+        events: {
+          type: 'array',
+          required: true,
+          items: obj({
+            date: { type: 'string', required: true },
+            type: { type: 'string', required: true },
+            title: { type: 'string', required: true },
+            account: { type: 'string', required: true },
+            amount_cents: { type: 'integer', required: true },
+            amount_yuan: { type: 'string', required: true },
+            direction: { type: 'string', enum: ['in', 'out'], required: true },
+          }),
+        },
+        daily: {
+          type: 'array',
+          required: true,
+          items: obj({
+            date: { type: 'string', required: true },
+            balance_cents: { type: 'integer', required: true },
+            balance_yuan: { type: 'string', required: true },
+          }),
+        },
+      }),
+      render: (_args, value) => {
+        const lines = [
+          `现金流预测（${value.from} 起 ${value.days} 天，仅统计非信用账户流动资金）：`,
+          `起始可用余额 ¥${value.starting_liquid_yuan} → 期末预计 ¥${value.ending_balance_yuan}；期间最低 ¥${value.lowest_balance_yuan}（${value.lowest_date}）`,
+        ]
+        if (value.lowest_balance_cents < 0) lines.push('【警告】预测期内余额会变成负数，可能出现资金缺口。')
+        if (value.next_income_date) {
+          lines.push(`下次收入到账：${value.next_income_date}；到账前最低余额 ¥${value.lowest_before_next_income_yuan}${value.lowest_before_next_income_date ? `（${value.lowest_before_next_income_date}）` : ''}`)
+        }
+        if (value.budget_burn_cents > 0) {
+          lines.push(`当月剩余预算预计支出 ¥${value.budget_burn_yuan}（约每天 ¥${value.budget_daily_burn_yuan}，已计入逐日预测）`)
+        }
+        if (value.events.length > 0) {
+          lines.push('预测期内事件：')
+          for (const e of value.events) lines.push(`- ${e.date} ${e.direction === 'in' ? '流入' : '流出'} ¥${e.amount_yuan} · ${e.title}${e.account ? `（${e.account}）` : ''}`)
+        }
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
+    isConcurrencySafe: () => true,
+    async execute(args) {
+      return callCore(() => store.forecast({ days: args.days ?? 30 }))
+    },
+  })
+
+  const reportTool = defineTool({
+    name: 'cashbook_report',
+    description: [
+      '肥鱼钱包：收支趋势/分类占比/商户排行/净资产曲线报表，以及年度报告导出（XLSX 或可打印 HTML）。',
+      'action="overview"（只读，免审批）：返回最近 N 个月收支趋势、当月分类占比与环比（如餐饮环比 +35%）、商户 Top 10（默认脱敏）、净资产曲线。',
+      'action="export"（写操作，需用户审批）：导出指定年份年度报告到绝对路径（拒绝覆盖已有文件）。format="xlsx" 生成含 6 个工作表的 Excel 工作簿；format="html" 生成自包含 HTML（浏览器打开后可打印另存为 PDF）。',
+    ].join('\n'),
+    parameters: {
+      action: { type: 'string', enum: ['overview', 'export'], required: true, description: 'overview 查看报表；export 导出年度报告（需审批）' },
+      months: optInt('仅 overview：趋势/净资产返回最近多少个月，1~24，默认 6'),
+      year: optInt('仅 export：报告年份（如 2027），默认今年'),
+      format: optStr('仅 export：导出格式 xlsx 或 html，默认 xlsx', { enum: ['xlsx', 'html'] }),
+      path: optStr('仅 export：导出目标文件的绝对路径（如 "D:\\\\账本导出\\\\cashbook-2027.xlsx"）'),
+    },
+    output: {
+      schema: obj({
+        action: { type: 'string', required: true },
+        trend: {
+          type: 'array',
+          items: obj({
+            month: { type: 'string', required: true },
+            income_cents: { type: 'integer', required: true },
+            income_yuan: { type: 'string', required: true },
+            expense_cents: { type: 'integer', required: true },
+            expense_yuan: { type: 'string', required: true },
+            net_cents: { type: 'integer', required: true },
+            net_yuan: { type: 'string', required: true },
+            expense_count: { type: 'integer', required: true },
+            income_count: { type: 'integer', required: true },
+          }),
+        },
+        categories: {
+          type: 'array',
+          items: obj({
+            category: { type: 'string', required: true },
+            expense_cents: { type: 'integer', required: true },
+            expense_yuan: { type: 'string', required: true },
+            count: { type: 'integer', required: true },
+            share_percent: { type: 'number', required: true },
+            prev_expense_cents: { type: 'integer', required: true },
+            prev_expense_yuan: { type: 'string', required: true },
+            change_cents: { type: 'integer', required: true },
+            change_yuan: { type: 'string', required: true },
+            has_previous: { type: 'boolean', required: true },
+            change_percent: { type: 'number', required: true },
+          }),
+        },
+        top_merchants: {
+          type: 'array',
+          items: obj({
+            merchant: { type: 'string', required: true },
+            expense_cents: { type: 'integer', required: true },
+            expense_yuan: { type: 'string', required: true },
+            count: { type: 'integer', required: true },
+          }),
+        },
+        net_worth: {
+          type: 'array',
+          items: obj({
+            month: { type: 'string', required: true },
+            date: { type: 'string', required: true },
+            net_worth_cents: { type: 'integer', required: true },
+            net_worth_yuan: { type: 'string', required: true },
+            assets_cents: { type: 'integer', required: true },
+            assets_yuan: { type: 'string', required: true },
+            debts_cents: { type: 'integer', required: true },
+            debts_yuan: { type: 'string', required: true },
+          }),
+        },
+        path: { type: 'string' },
+        format: { type: 'string' },
+        year: { type: 'integer' },
+        bytes: { type: 'integer' },
+      }),
+      render: (_args, value) => {
+        if (value.action === 'export') {
+          return [{ type: 'text', text: `已导出 ${value.year} 年度报告到 ${value.path}（${String(value.format).toUpperCase()}，${value.bytes} 字节）。` }]
+        }
+        const lines = ['肥鱼钱包报表：']
+        if (value.trend.length > 0) {
+          lines.push('月度收支趋势：')
+          for (const m of value.trend) lines.push(`- ${m.month}：收入 ¥${m.income_yuan}，支出 ¥${m.expense_yuan}，净结余 ¥${m.net_yuan}`)
+        }
+        if (value.categories.length > 0) {
+          lines.push('本月分类占比与环比：')
+          for (const c of value.categories.slice(0, 10)) {
+            const mom = c.has_previous ? `，环比 ${c.change_percent > 0 ? '+' : ''}${c.change_percent}%` : '，上月无基数'
+            lines.push(`- ${c.category}：¥${c.expense_yuan}（占比 ${c.share_percent}%${mom}）`)
+          }
+        }
+        if (value.top_merchants.length > 0) {
+          lines.push('本月商户 Top：')
+          for (const m of value.top_merchants) lines.push(`- ${m.merchant}：¥${m.expense_yuan}（${m.count} 笔）`)
+        }
+        if (value.net_worth.length > 0) {
+          lines.push('净资产曲线：')
+          for (const n of value.net_worth) lines.push(`- ${n.month}（${n.date}）：净资产 ¥${n.net_worth_yuan}（资产 ¥${n.assets_yuan}，负债 ¥${n.debts_yuan}）`)
+        }
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
+    presentCall(args) {
+      return {
+        card: 'generic',
+        title: args.action === 'export' ? `肥鱼钱包：导出年度报告 ${args.year ?? ''}` : '肥鱼钱包：查看报表',
+      }
+    },
+    async execute(args) {
+      if (args.action === 'overview') {
+        const months = args.months ?? 6
+        if (!Number.isInteger(months) || months < 1 || months > 24) {
+          throw new ToolArgsError(['months 必须是 1~24 之间的整数'])
+        }
+        const month = localTodayIso().slice(0, 7)
+        const trend = await callCore(() => store.monthlyTrend({ months }))
+        const breakdown = await callCore(() => store.categoryBreakdown({ month }))
+        const merchants = await callCore(() => store.merchantTop({ limit: 10, month }))
+        const netWorth = await callCore(() => store.netWorthSeries({ months }))
+        return {
+          action: 'overview',
+          trend,
+          categories: breakdown.categories,
+          // 与 recent/query 一致：工具输出里的商户名默认脱敏
+          top_merchants: merchants.items.map((m) => ({ ...m, merchant: maskMerchantText(m.merchant) })),
+          net_worth: netWorth,
+        }
+      }
+      if (args.path === undefined) {
+        throw new ToolArgsError(['action 为 "export" 时必须提供 path（导出目标文件的绝对路径）'])
+      }
+      if (!isAbsolute(args.path)) {
+        throw new ToolArgsError([`path 必须是绝对路径，收到 "${args.path}"。请向用户确认导出目录后传入完整绝对路径。`])
+      }
+      const format = args.format ?? 'xlsx'
+      if (!['xlsx', 'html'].includes(format)) {
+        throw new ToolArgsError(['format 必须是 xlsx 或 html'])
+      }
+      const year = args.year ?? Number(localTodayIso().slice(0, 4))
+      const report = await callCore(() => store.annualReport({ year }))
+      const target = resolve(args.path)
+      if (existsSync(target)) {
+        throw new ToolArgsError([`目标文件已存在，为避免覆盖已有文件已中止：${target}。请换一个新的文件名。`])
+      }
+      const content = format === 'html' ? buildAnnualHtml(report) : buildAnnualWorkbook(report)
+      try {
+        mkdirSync(dirname(target), { recursive: true })
+        writeFileSync(target, content, { encoding: format === 'html' ? 'utf8' : undefined, flag: 'wx' })
+      } catch (err) {
+        if (err && err.code === 'EEXIST') {
+          throw new ToolArgsError([`目标文件已存在，为避免覆盖已有文件已中止：${target}`])
+        }
+        if (err && ['EACCES', 'EPERM', 'ENOENT', 'EISDIR', 'ENOTDIR'].includes(err.code)) {
+          throw new ToolArgsError([`无法写入报告文件 ${target}（${err.code}）。请检查路径是否合法、目录是否有写权限。`])
+        }
+        throw err
+      }
+      return {
+        action: 'export',
+        path: target,
+        format,
+        year: report.year,
+        bytes: Buffer.isBuffer(content) ? content.length : Buffer.byteLength(content, 'utf8'),
+      }
+    },
+  })
+
   return [
     accountsTool,
     manageAccountTool,
@@ -2038,6 +2359,8 @@ export function buildCashbookTools(store) {
     iouTool,
     closeTool,
     digestTool,
+    forecastTool,
+    reportTool,
   ]
 }
 
@@ -2061,4 +2384,6 @@ export const CASHBOOK_TOOL_NAMES = [
   'cashbook_iou',
   'cashbook_close',
   'cashbook_digest',
+  'cashbook_forecast',
+  'cashbook_report',
 ]

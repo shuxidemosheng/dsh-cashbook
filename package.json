@@ -1,7 +1,7 @@
 {
   "name": "dsh-cashbook",
-  "version": "0.5.0",
-  "description": "肥鱼钱包（dsh-cashbook）：DeepSeek Harness 本地个人记账、预算、应收应付与信用卡账期提醒插件",
+  "version": "0.6.0",
+  "description": "肥鱼钱包（dsh-cashbook）：DeepSeek Harness 本地个人记账、预算、应收应付、信用卡账期、报表与现金流预测插件",
   "icon": "icon.svg",
   "type": "module",
   "main": "./index.js",

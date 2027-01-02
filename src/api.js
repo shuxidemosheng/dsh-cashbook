@@ -15,7 +15,7 @@
  * 5. 说明：本页面是给你本人在已登录的界面上看的，所以看板列表里的商户名不做星号脱敏（脱敏只针对发给 LLM 的工具输出）。
  */
 
-import { localTodayIso } from './money.js'
+import { localTodayIso, isValidMonth } from './money.js'
 import { CashbookError } from './money.js'
 import { parseBillBuffer, IMPORT_LIMITS } from './import.js'
 
@@ -41,14 +41,20 @@ const JSON_BODY_LIMIT = 64 * 1024
  * 构造看板数据（纯读库操作，抽出来方便测试与复用）。
  * @param {import('./store.js').CashbookStore} store
  */
-export function buildOverviewPayload(store) {
+export function buildOverviewPayload(store, options = {}) {
   const now = new Date()
   const today = localTodayIso(now)
-  const month = today.slice(0, 7)
+  const currentMonth = today.slice(0, 7)
+  // 支持看板按月份切换（?month=YYYY-MM）；非法或缺省时回退当前月。
+  const month = typeof options.month === 'string' && isValidMonth(options.month) ? options.month : currentMonth
+  const months = Number.isInteger(options.months) && options.months >= 1 && options.months <= 24 ? options.months : 6
+  const breakdown = store.categoryBreakdown({ month })
+  const merchants = store.merchantTop({ limit: 5, month })
   return {
     generated_at: now.toISOString(),
     today,
     month,
+    current_month: currentMonth,
     accounts: store.listAccounts(),
     summary: store.summary({ month }),
     recent: store.recent({ limit: 8 }).items,
@@ -64,6 +70,13 @@ export function buildOverviewPayload(store) {
       .map((a) => store.creditStatement({ account: a.name })),
     closed_months: store.listClosedMonths({ limit: 12 }),
     digest: store.digest({ days: 7 }),
+    // v0.6.0：趋势、分类占比与环比、商户 Top5、净资产曲线、现金流预测、预算变更历史（只读）
+    trend: store.monthlyTrend({ months, endMonth: month }),
+    categories: breakdown.categories,
+    top_merchants: merchants.items,
+    net_worth: store.netWorthSeries({ months, endMonth: month }),
+    forecast: store.forecast({ days: 30 }),
+    budget_history: store.listBudgetHistory({ limit: 10 }),
   }
 }
 
@@ -245,7 +258,11 @@ export function createOverviewHandler(store) {
       return
     }
     try {
-      const payload = buildOverviewPayload(store)
+      const url = new URL(req.url ?? '/', 'http://localhost')
+      const month = url.searchParams.get('month') || undefined
+      const monthsRaw = url.searchParams.get('months')
+      const months = monthsRaw !== null && /^\d+$/.test(monthsRaw) ? Number(monthsRaw) : undefined
+      const payload = buildOverviewPayload(store, { month, months })
       if (req.method === 'HEAD') {
         res.writeHead(200, { 'cache-control': 'no-store' })
         res.end()

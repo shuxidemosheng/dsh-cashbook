@@ -3,12 +3,12 @@
  *
  * 不启动完整 DSH 服务器、不消耗 API Key，而是用：
  * 1. 真实的 defineTool（已在本机 node_modules 安装 0.4.0-rc.2）校验工具参数与输出 JSON Schema；
- * 2. 一个轻量 mock Cordis ctx，检查 index.js 是否正确声明 inject、注册全部 18 个工具、
+ * 2. 一个轻量 mock Cordis ctx，检查 index.js 是否正确声明 inject、注册全部 20 个工具、
  *    挂载 tools/pre-execute 审批门禁、非 CNY 配置响亮报错，以及卸载时自动关闭 SQLite。
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, readFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
@@ -20,6 +20,7 @@ import {
   buildApprovalPrompt,
 } from '../src/tools.js'
 import { apply, name, inject, Config } from '../index.js'
+import { readXlsxRows } from '../src/import.js'
 
 const execCtx = { signal: new AbortController().signal }
 
@@ -81,7 +82,7 @@ test('插件导出契约符合 Cordis 规范', () => {
   assert.deepEqual(Config({}), { dbPath: '', currency: 'CNY', requireApproval: true })
 })
 
-test('apply 注册全部 18 个工具、挂载审批钩子，卸载 effect 自动关闭数据库句柄', () => {
+test('apply 注册全部 20 个工具、挂载审批钩子，卸载 effect 自动关闭数据库句柄', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'cashbook-apply-'))
   const dbFile = path.join(dir, 'ledger.sqlite')
   const ctx = createMockCtx()
@@ -136,6 +137,9 @@ test('审批门禁策略矩阵：读工具放行（next），写工具返回 ask
       ['cashbook_iou', { action: 'list' }],
       ['cashbook_close', { action: 'list' }],
       ['cashbook_digest', { days: 7 }],
+      ['cashbook_budget', { action: 'history' }],
+      ['cashbook_forecast', { days: 30 }],
+      ['cashbook_report', { action: 'overview', months: 6 }],
     ]) {
       const decision = await gate({ name: toolName, arguments: args }, nextAllow)
       assert.deepEqual(decision, { kind: 'allow' }, `${toolName} 只读调用不应弹审批`)
@@ -164,6 +168,9 @@ test('审批门禁策略矩阵：读工具放行（next），写工具返回 ask
       ['cashbook_close', { action: 'close', month: '2026-12' }],
       ['cashbook_close', { action: 'reopen', month: '2026-12', reason: '补记一笔' }],
       ['cashbook_close', {}],
+      ['cashbook_budget', { action: 'delete', category: '餐饮' }],
+      ['cashbook_report', { action: 'export', year: 2026, format: 'xlsx', path: 'D:/exports/report.xlsx' }],
+      ['cashbook_report', {}],
       // 模型漏传 action 时按写操作处理（宁可多问一次）
       ['cashbook_recurring', {}],
     ]) {
@@ -193,7 +200,7 @@ test('defineTool 真实参数校验与规范输出校验、错误抛 ToolArgsErr
     const latest = await byName.cashbook_recent.execute({ limit: 1 }, execCtx)
     const txId = latest.items[0].id
 
-    // 遍历 18 个工具的默认/合法调用，逐一校验返回值满足编译后的 JSON Schema，且 render 输出非空文本
+    // 遍历 20 个工具的默认/合法调用，逐一校验返回值满足编译后的 JSON Schema，且 render 输出非空文本
     const sampleCalls = {
       cashbook_accounts: {},
       cashbook_manage_account: { action: 'update', name: '支付宝', new_name: '支付宝余额' },
@@ -213,6 +220,8 @@ test('defineTool 真实参数校验与规范输出校验、错误抛 ToolArgsErr
       cashbook_iou: { action: 'list' },
       cashbook_close: { action: 'list' },
       cashbook_digest: { days: 7 },
+      cashbook_forecast: { days: 30 },
+      cashbook_report: { action: 'overview', months: 6 },
     }
     assert.deepEqual(Object.keys(sampleCalls).sort(), [...CASHBOOK_TOOL_NAMES].sort(), '样例必须覆盖全部注册工具')
     for (const [toolName, args] of Object.entries(sampleCalls)) {
@@ -270,6 +279,57 @@ test('defineTool 真实参数校验与规范输出校验、错误抛 ToolArgsErr
   }
 })
 
+test('v0.6.0 cashbook_report 导出：XLSX 可回读、HTML 可打印、拒绝覆盖与相对路径；forecast 输出合法', async () => {
+  const store = new CashbookStore({ dbPath: ':memory:' })
+  const exportDir = mkdtempSync(path.join(tmpdir(), 'cashbook-report-export-'))
+  try {
+    store.createAccount({ name: '微信零钱', type: 'cash', initialBalanceCents: 500000 })
+    store.recordTransaction({ kind: 'expense', amountCents: 12345, account: '微信零钱', category: '餐饮', merchant: '星巴克', idempotencyKey: 'rep-1', occurredOn: '2026-12-10' })
+    store.recordTransaction({ kind: 'income', amountCents: 800000, account: '微信零钱', category: '工资', idempotencyKey: 'rep-2', occurredOn: '2026-12-05' })
+    store.setBudget({ category: '餐饮', amountCents: 100000, rollover: true })
+    const tools = buildCashbookTools(store)
+    const byName = Object.fromEntries(tools.map((t) => [t.name, t]))
+
+    // forecast 工具输出符合 schema 且 render 正常
+    const fc = await byName.cashbook_forecast.execute({ days: 14 }, execCtx)
+    validateJsonSchemaValue(byName.cashbook_forecast.output.schema, fc)
+    assert.equal(fc.days, 14)
+    assert.ok(byName.cashbook_forecast.output.render({ days: 14 }, fc)[0].text.includes('现金流预测'))
+
+    // report overview：商户名默认脱敏
+    const ov = await byName.cashbook_report.execute({ action: 'overview', months: 6 }, execCtx)
+    validateJsonSchemaValue(byName.cashbook_report.output.schema, ov)
+    assert.equal(ov.action, 'overview')
+    assert.ok(ov.trend.length === 6)
+
+    // export xlsx：文件生成且可被项目自己的 xlsx 解析器回读
+    const xlsxPath = path.join(exportDir, 'annual-2026.xlsx')
+    const ex = await byName.cashbook_report.execute({ action: 'export', year: 2026, format: 'xlsx', path: xlsxPath }, execCtx)
+    validateJsonSchemaValue(byName.cashbook_report.output.schema, ex)
+    assert.equal(ex.action, 'export')
+    assert.ok(existsSync(xlsxPath))
+    const rows = readXlsxRows(readFileSync(xlsxPath))
+    assert.equal(rows[0][0], '项目')
+    assert.equal(rows[1][1], '2026')
+    // 已存在拒绝覆盖
+    await assert.rejects(
+      byName.cashbook_report.execute({ action: 'export', year: 2026, format: 'xlsx', path: xlsxPath }, execCtx),
+      /已存在/,
+    )
+    // html 导出
+    const htmlPath = path.join(exportDir, 'annual-2026.html')
+    const eh = await byName.cashbook_report.execute({ action: 'export', year: 2026, format: 'html', path: htmlPath }, execCtx)
+    assert.equal(eh.format, 'html')
+    const html = readFileSync(htmlPath, 'utf8')
+    assert.ok(html.includes('2026 年度报告'))
+    // 相对路径与缺 path 被拒绝
+    await assert.rejects(byName.cashbook_report.execute({ action: 'export', year: 2026, format: 'html', path: 'relative.html' }, execCtx), /绝对路径/)
+    await assert.rejects(byName.cashbook_report.execute({ action: 'export', year: 2026 }, execCtx), /必须提供 path/)
+  } finally {
+    store.close()
+  }
+})
+
 test('needsApproval 与 buildApprovalPrompt 独立单元校验', () => {
   assert.equal(needsApproval('cashbook_record', {}), true)
   assert.equal(needsApproval('cashbook_manage_account', {}), true)
@@ -303,6 +363,12 @@ test('needsApproval 与 buildApprovalPrompt 独立单元校验', () => {
   assert.equal(needsApproval('cashbook_close', { action: 'close' }), true)
   assert.equal(needsApproval('cashbook_close', { action: 'reopen' }), true)
   assert.equal(needsApproval('cashbook_close', {}), true, '结账漏传 action 按写操作处理')
+  assert.equal(needsApproval('cashbook_budget', { action: 'history' }), false)
+  assert.equal(needsApproval('cashbook_budget', { action: 'delete' }), true)
+  assert.equal(needsApproval('cashbook_forecast', {}), false)
+  assert.equal(needsApproval('cashbook_report', { action: 'overview' }), false)
+  assert.equal(needsApproval('cashbook_report', { action: 'export' }), true)
+  assert.equal(needsApproval('cashbook_report', {}), true, '报表漏传 action 按写操作处理')
 
   const p = buildApprovalPrompt('cashbook_record', { kind: 'transfer', amount: '500', from_account: '工资卡', to_account: '信用卡' })
   assert.ok(p.reason.includes('500') && p.reason.includes('工资卡') && p.reason.includes('信用卡'))

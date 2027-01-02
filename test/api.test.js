@@ -277,6 +277,20 @@ test('看板概览接口包含导入批次、应收应付、账期与提醒摘�
     assert.ok(body.statements[0].period_start && body.statements[0].period_end && body.statements[0].due_date)
     assert.ok(Array.isArray(body.closed_months))
     assert.ok(Array.isArray(body.digest.reminders))
+    assert.equal(body.trend.length, 6, '默认返回近 6 个月趋势')
+    assert.ok(Array.isArray(body.categories))
+    assert.ok(Array.isArray(body.top_merchants))
+    assert.equal(body.net_worth.length, 6)
+    assert.ok(body.forecast && Array.isArray(body.forecast.daily))
+    assert.ok(Array.isArray(body.budget_history))
+    // 指定历史月份查询：month 生效且 summary.month 跟随
+    const resOld = mockRes()
+    await handler({ method: 'GET', url: '/dsh-cashbook/api/overview?month=2026-11&months=3' }, resOld)
+    const oldBody = JSON.parse(resOld.state.body)
+    assert.equal(oldBody.month, '2026-11')
+    assert.equal(oldBody.summary.month, '2026-11')
+    assert.equal(oldBody.trend.length, 3)
+    assert.equal(oldBody.trend[2].month, '2026-11')
   } finally {
     store.close()
   }
