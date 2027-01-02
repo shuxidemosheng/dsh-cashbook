@@ -3,7 +3,7 @@
  *
  * 不启动完整 DSH 服务器、不消耗 API Key，而是用：
  * 1. 真实的 defineTool（已在本机 node_modules 安装 0.4.0-rc.2）校验工具参数与输出 JSON Schema；
- * 2. 一个轻量 mock Cordis ctx，检查 index.js 是否正确声明 inject、注册全部 14 个工具、
+ * 2. 一个轻量 mock Cordis ctx，检查 index.js 是否正确声明 inject、注册全部 18 个工具、
  *    挂载 tools/pre-execute 审批门禁、非 CNY 配置响亮报错，以及卸载时自动关闭 SQLite。
  */
 import test from 'node:test'
@@ -81,7 +81,7 @@ test('插件导出契约符合 Cordis 规范', () => {
   assert.deepEqual(Config({}), { dbPath: '', currency: 'CNY', requireApproval: true })
 })
 
-test('apply 注册全部 14 个工具、挂载审批钩子，卸载 effect 自动关闭数据库句柄', () => {
+test('apply 注册全部 18 个工具、挂载审批钩子，卸载 effect 自动关闭数据库句柄', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'cashbook-apply-'))
   const dbFile = path.join(dir, 'ledger.sqlite')
   const ctx = createMockCtx()
@@ -132,6 +132,10 @@ test('审批门禁策略矩阵：读工具放行（next），写工具返回 ask
       ['cashbook_category', { action: 'list' }],
       ['cashbook_import', { action: 'preview', file_path: 'D:/bills/wechat.csv' }],
       ['cashbook_import', { action: 'list' }],
+      ['cashbook_statement', { account: '招行信用卡' }],
+      ['cashbook_iou', { action: 'list' }],
+      ['cashbook_close', { action: 'list' }],
+      ['cashbook_digest', { days: 7 }],
     ]) {
       const decision = await gate({ name: toolName, arguments: args }, nextAllow)
       assert.deepEqual(decision, { kind: 'allow' }, `${toolName} 只读调用不应弹审批`)
@@ -153,6 +157,13 @@ test('审批门禁策略矩阵：读工具放行（next），写工具返回 ask
       ['cashbook_import', { action: 'commit', batch_id: 'b-1', default_account: '微信零钱' }],
       ['cashbook_import', { action: 'rollback', batch_id: 'b-1' }],
       ['cashbook_import', {}],
+      ['cashbook_iou', { action: 'create', kind: 'receivable', title: '垫付', amount: '100.00' }],
+      ['cashbook_iou', { action: 'settle', id: 'iou-1', amount: '50.00' }],
+      ['cashbook_iou', { action: 'void', id: 'iou-1', reason: '登记错了' }],
+      ['cashbook_iou', {}],
+      ['cashbook_close', { action: 'close', month: '2026-12' }],
+      ['cashbook_close', { action: 'reopen', month: '2026-12', reason: '补记一笔' }],
+      ['cashbook_close', {}],
       // 模型漏传 action 时按写操作处理（宁可多问一次）
       ['cashbook_recurring', {}],
     ]) {
@@ -173,15 +184,16 @@ test('defineTool 真实参数校验与规范输出校验、错误抛 ToolArgsErr
     const tools = buildCashbookTools(store)
     const byName = Object.fromEntries(tools.map((t) => [t.name, t]))
 
-    // 通过工具创建账户与一笔消费
+    // 通过工具创建账户与一笔消费（另建一个信用账户供账期工具使用）
     await byName.cashbook_manage_account.execute({ action: 'create', name: '支付宝', type: 'cash', initial_balance: '200.00' }, execCtx)
+    await byName.cashbook_manage_account.execute({ action: 'create', name: '测试信用卡', type: 'credit', credit_limit: '10000.00', billing_day: 5, due_day: 23 }, execCtx)
     await byName.cashbook_record.execute({ kind: 'expense', amount: '25.50', account: '支付宝', category: '午餐', merchant: '麦当劳餐厅', idempotency_key: 'p-1' }, execCtx)
 
     // 取一笔真实交易 id 供编辑/作废类工具使用
     const latest = await byName.cashbook_recent.execute({ limit: 1 }, execCtx)
     const txId = latest.items[0].id
 
-    // 遍历 14 个工具的默认/合法调用，逐一校验返回值满足编译后的 JSON Schema，且 render 输出非空文本
+    // 遍历 18 个工具的默认/合法调用，逐一校验返回值满足编译后的 JSON Schema，且 render 输出非空文本
     const sampleCalls = {
       cashbook_accounts: {},
       cashbook_manage_account: { action: 'update', name: '支付宝', new_name: '支付宝余额' },
@@ -197,6 +209,10 @@ test('defineTool 真实参数校验与规范输出校验、错误抛 ToolArgsErr
       cashbook_query: { limit: 5 },
       cashbook_export: { format: 'csv', path: path.join(exportDir, 'export.csv') },
       cashbook_import: { action: 'list' },
+      cashbook_statement: { account: '测试信用卡' },
+      cashbook_iou: { action: 'list' },
+      cashbook_close: { action: 'list' },
+      cashbook_digest: { days: 7 },
     }
     assert.deepEqual(Object.keys(sampleCalls).sort(), [...CASHBOOK_TOOL_NAMES].sort(), '样例必须覆盖全部注册工具')
     for (const [toolName, args] of Object.entries(sampleCalls)) {
@@ -259,6 +275,7 @@ test('needsApproval 与 buildApprovalPrompt 独立单元校验', () => {
   assert.equal(needsApproval('cashbook_manage_account', {}), true)
   assert.equal(needsApproval('cashbook_budget', { action: 'set' }), true)
   assert.equal(needsApproval('cashbook_budget', { action: 'list' }), false)
+  assert.equal(needsApproval('cashbook_budget', {}), true, '预算漏传 action 时按写操作处理（fail-closed）')
   assert.equal(needsApproval('cashbook_accounts', {}), false)
   assert.equal(needsApproval('cashbook_edit_record', { action: 'update' }), true)
   assert.equal(needsApproval('cashbook_reconcile', {}), true)
@@ -275,6 +292,17 @@ test('needsApproval 与 buildApprovalPrompt 独立单元校验', () => {
   assert.equal(needsApproval('cashbook_import', { action: 'commit' }), true)
   assert.equal(needsApproval('cashbook_import', { action: 'rollback' }), true)
   assert.equal(needsApproval('cashbook_import', {}), true, '导入漏传 action 按写操作处理')
+  assert.equal(needsApproval('cashbook_statement', {}), false)
+  assert.equal(needsApproval('cashbook_digest', {}), false)
+  assert.equal(needsApproval('cashbook_iou', { action: 'list' }), false)
+  assert.equal(needsApproval('cashbook_iou', { action: 'create' }), true)
+  assert.equal(needsApproval('cashbook_iou', { action: 'settle' }), true)
+  assert.equal(needsApproval('cashbook_iou', { action: 'void' }), true)
+  assert.equal(needsApproval('cashbook_iou', {}), true, '应收应付漏传 action 按写操作处理')
+  assert.equal(needsApproval('cashbook_close', { action: 'list' }), false)
+  assert.equal(needsApproval('cashbook_close', { action: 'close' }), true)
+  assert.equal(needsApproval('cashbook_close', { action: 'reopen' }), true)
+  assert.equal(needsApproval('cashbook_close', {}), true, '结账漏传 action 按写操作处理')
 
   const p = buildApprovalPrompt('cashbook_record', { kind: 'transfer', amount: '500', from_account: '工资卡', to_account: '信用卡' })
   assert.ok(p.reason.includes('500') && p.reason.includes('工资卡') && p.reason.includes('信用卡'))

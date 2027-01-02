@@ -44,11 +44,15 @@ import {
   isValidMonth,
   shiftIsoDate,
   daysInMonth,
+  dayInMonthIso,
 } from './money.js'
 
 export const ACCOUNT_TYPES = ['cash', 'bank', 'credit', 'other']
 export const TX_KINDS = ['expense', 'income', 'transfer']
-export const TX_SOURCES = ['manual', 'reconcile', 'recurring', 'import']
+// iou：应收/应付的垫付、借入与核销（只改变账户余额，不计入收支与预算，类似余额校准）
+export const TX_SOURCES = ['manual', 'reconcile', 'recurring', 'import', 'iou']
+export const IOU_KINDS = ['receivable', 'payable']
+export const IOU_STATUSES = ['open', 'settled', 'voided']
 
 /** 内置分类（第一版常用集合）。aliases 用于把口语化说法归并到标准分类，避免报表碎片化。 */
 export const BUILTIN_CATEGORIES = [
@@ -256,7 +260,8 @@ CREATE TABLE IF NOT EXISTS import_batches (
   summary_json TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL,
   committed_at TEXT,
-  rolled_back_at TEXT
+  rolled_back_at TEXT,
+  linked_count INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS import_staging (
@@ -283,6 +288,46 @@ CREATE TABLE IF NOT EXISTS merchant_rules (
   category TEXT NOT NULL,
   source TEXT NOT NULL DEFAULT 'learned',
   updated_at TEXT NOT NULL
+) STRICT;
+
+-- 应收应付（v0.5.0）：垫付/报销/借还款台账。
+-- 与 transactions 的关系：若提供 account，则在创建/核销时各生成一笔 source='iou' 的交易来反映资金流动，
+-- 这类交易【不计入】收支统计与预算（类似 reconcile），只影响账户余额；不提供 account 则只做台账（如报销已有支出）。
+CREATE TABLE IF NOT EXISTS ious (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('receivable', 'payable')),
+  title TEXT NOT NULL,
+  counterparty TEXT NOT NULL DEFAULT '',
+  amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+  settled_cents INTEGER NOT NULL DEFAULT 0 CHECK (settled_cents >= 0 AND settled_cents <= amount_cents),
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'settled', 'voided')),
+  occurred_on TEXT NOT NULL,
+  due_on TEXT,
+  note TEXT,
+  create_tx_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_ious_status ON ious(status, due_on);
+
+CREATE TABLE IF NOT EXISTS iou_settlements (
+  id TEXT PRIMARY KEY,
+  iou_id TEXT NOT NULL REFERENCES ious(id),
+  amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+  account_id TEXT REFERENCES accounts(id),
+  tx_id TEXT,
+  occurred_on TEXT NOT NULL,
+  note TEXT,
+  created_at TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_iou_settlements_iou ON iou_settlements(iou_id);
+
+-- 月度结账锁定（v0.5.0）：已结账月份不允许再记账、改账、作废、导入或核销，保证历史账目稳定可审计。
+CREATE TABLE IF NOT EXISTS period_closes (
+  month TEXT PRIMARY KEY,
+  closed_at TEXT NOT NULL,
+  note TEXT,
+  summary_json TEXT NOT NULL DEFAULT '{}'
 ) STRICT;
 `
 
@@ -323,6 +368,54 @@ function cmpMonth(a, b) {
 /** 把 LIKE 关键词里的 % 和 _ 转义成字面量（配合 ESCAPE '\\'）。 */
 function escapeLike(text) {
   return text.replace(/[\\%_]/g, (ch) => `\\${ch}`)
+}
+
+/** 商户名归一化：转小写并去掉空白与常见标点，用于对账时的“商户相似”比较。 */
+function normalizeMerchantText(text) {
+  return String(text ?? '').toLowerCase().replace(/[\s\-_·.,，。:：;；()（）【】\[\]「」'"!?！？]/g, '')
+}
+
+/**
+ * 比较两个商户名的相似度，返回 { score, reason }，不相似返回 null。
+ * 规则：归一化后完全一致=1；互相包含=0.85；否则用字符二元组 Dice 系数（对中文店名较稳健）。
+ */
+function merchantSimilarity(a, b) {
+  const x = normalizeMerchantText(a)
+  const y = normalizeMerchantText(b)
+  if (!x || !y) return null
+  if (x === y) return { score: 1, reason: '商户名一致' }
+  if (x.length >= 2 && y.length >= 2 && (x.includes(y) || y.includes(x))) {
+    return { score: 0.85, reason: '商户名互相包含' }
+  }
+  if (x.length < 2 || y.length < 2) return null
+  const bigrams = (s) => {
+    const map = new Map()
+    for (let i = 0; i < s.length - 1; i += 1) {
+      const g = s.slice(i, i + 2)
+      map.set(g, (map.get(g) ?? 0) + 1)
+    }
+    return map
+  }
+  const bx = bigrams(x)
+  const by = bigrams(y)
+  let overlap = 0
+  let totalX = 0
+  let totalY = 0
+  for (const n of bx.values()) totalX += n
+  for (const n of by.values()) totalY += n
+  for (const [g, n] of bx) overlap += Math.min(n, by.get(g) ?? 0)
+  const dice = (2 * overlap) / (totalX + totalY)
+  if (dice >= 0.5) return { score: Math.round(dice * 100) / 100, reason: '商户名相似' }
+  return null
+}
+
+/** 两个 YYYY-MM-DD 日期之间相差的天数绝对值（纯 UTC 日历计算，不受时区影响）。 */
+function daysBetweenIso(a, b) {
+  const pa = parseIsoDate(a)
+  const pb = parseIsoDate(b)
+  const ta = Date.UTC(pa.y, pa.m - 1, pa.d)
+  const tb = Date.UTC(pb.y, pb.m - 1, pb.d)
+  return Math.abs(Math.round((ta - tb) / 86400000))
 }
 
 /**
@@ -397,6 +490,9 @@ export class CashbookStore {
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_tx_voided ON transactions(voided_at)')
     // 外部单号唯一索引（部分索引：只约束已填 external_id 的行）——同一笔账单无论重复导入多少次都只入账一次。
     this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_tx_external ON transactions(source, external_id) WHERE external_id IS NOT NULL')
+    // v0.5.0：导入批次新增“已关联到已有交易”的数量（对账匹配链接），旧库补列。
+    const batchCols = new Set(this.db.prepare('PRAGMA table_info(import_batches)').all().map((c) => c.name))
+    if (!batchCols.has('linked_count')) this.db.exec('ALTER TABLE import_batches ADD COLUMN linked_count INTEGER NOT NULL DEFAULT 0')
     // 内置分类只补缺失项（INSERT OR IGNORE），用户自定义的分类与别名不会被覆盖。
     const ins = this.db.prepare(
       'INSERT OR IGNORE INTO categories (name, kind, aliases, is_builtin, sort_order) VALUES (?, ?, ?, 1, ?)',
@@ -495,6 +591,42 @@ export class CashbookStore {
     return row ? this.#formatAccount(row) : null
   }
 
+  // ---------- 月度结账锁定（v0.5.0） ----------
+
+  /** 某个月份（YYYY-MM）是否已结账锁定。 */
+  isMonthClosed(month) {
+    if (!isValidMonth(month)) {
+      throw new CashbookError('INVALID_MONTH', `月份格式必须是 YYYY-MM，收到 "${String(month)}"`)
+    }
+    return Boolean(this.db.prepare('SELECT 1 AS hit FROM period_closes WHERE month = ?').get(month))
+  }
+
+  /** 写操作前置校验：交易日期所在月份若已结账，拒绝修改并提示先 reopen。 */
+  #assertMonthOpen(iso, label = '交易') {
+    const month = iso.slice(0, 7)
+    if (this.isMonthClosed(month)) {
+      throw new CashbookError('PERIOD_CLOSED', `${label}所在月份 ${month} 已结账锁定，不能再写入或修改；如确需修改，请先用 cashbook_close 的 reopen 解锁该月`)
+    }
+  }
+
+  /** 读取某账户在指定日期结束时的净资产余额（只统计 occurred_on <= iso 的有效交易）。 */
+  #balanceAsOf(accountId, iso) {
+    const row = this.db.prepare(`
+      WITH deltas AS (
+        SELECT amount_cents AS d FROM transactions WHERE kind = 'income' AND ${ACTIVE} AND occurred_on <= ? AND account_id = ?
+        UNION ALL
+        SELECT -amount_cents AS d FROM transactions WHERE kind = 'expense' AND ${ACTIVE} AND occurred_on <= ? AND account_id = ?
+        UNION ALL
+        SELECT amount_cents AS d FROM transactions WHERE kind = 'transfer' AND ${ACTIVE} AND occurred_on <= ? AND to_account_id = ?
+        UNION ALL
+        SELECT -amount_cents AS d FROM transactions WHERE kind = 'transfer' AND ${ACTIVE} AND occurred_on <= ? AND from_account_id = ?
+      )
+      SELECT COALESCE(SUM(d), 0) AS delta FROM deltas
+    `).get(iso, accountId, iso, accountId, iso, accountId, iso, accountId)
+    const acc = this.db.prepare('SELECT initial_balance_cents FROM accounts WHERE id = ?').get(accountId)
+    return (acc?.initial_balance_cents ?? 0) + (row?.delta ?? 0)
+  }
+
   // ---------- 账户 ----------
 
   /**
@@ -557,6 +689,12 @@ export class CashbookStore {
         const dup = this.db.prepare('SELECT id FROM accounts WHERE name = ? AND id != ?').get(nextName, row.id)
         if (dup) throw new CashbookError('ACCOUNT_EXISTS', `账户名"${nextName}"已被其他账户占用`)
       }
+      // 与 createAccount 保持同一套约束：只有信用账户才能设置额度、账单日与还款日。
+      // 若不加这道校验，对现金/储蓄账户 update 一次就会写进信用字段，返回对象语义自相矛盾。
+      if (row.type !== 'credit'
+        && (input.creditLimitCents !== undefined || input.billingDay !== undefined || input.dueDay !== undefined)) {
+        throw new CashbookError('INVALID_PARAM', `账户"${row.name}"不是信用账户（credit），不能设置信用额度、账单日或还款日`)
+      }
       const creditLimitCents = input.creditLimitCents !== undefined
         ? optionalInt(input.creditLimitCents, '信用额度（分）', 0, MAX_AMOUNT_CENTS)
         : row.credit_limit_cents
@@ -586,9 +724,14 @@ export class CashbookStore {
     const text = requireText(input, '分类', 30)
     const rows = this.db.prepare('SELECT name, kind, aliases FROM categories').all()
     const lower = text.toLowerCase()
+    // 第一步：精确匹配分类名时【必须】同时匹配 kind。
+    // 原因：内置分类里存在跨收支重名/撞名（例如收入分类“红包”与支出分类“人情”的别名“红包”）。
+    // 如果只比名称不看 kind，记一笔支出 category="红包" 会被归到收入分类“红包”名下，
+    // 导致支出排行错位、对“人情”设置的预算统计不到这笔钱。
     for (const r of rows) {
-      if (r.name === text) return r.name
+      if (r.name === text && r.kind === kind) return r.name
     }
+    // 第二步：按别名归并（只匹配同 kind 的分类；跨 kind 同名时继续走别名，如支出“红包”→人情）。
     for (const r of rows) {
       if (r.kind !== kind) continue
       const aliases = JSON.parse(r.aliases || '[]')
@@ -603,18 +746,53 @@ export class CashbookStore {
       .map((r) => ({ name: r.name, kind: r.kind, aliases: JSON.parse(r.aliases || '[]'), builtin: r.is_builtin === 1 }))
   }
 
-  /** 新增自定义分类（或给已有分类追加别名）。 */
+  /**
+   * 新增自定义分类（或给已有分类追加别名）。
+   * 注意：同名分类已存在时【不会覆盖原有别名】——若 kind 一致则把新别名合并追加进去（保留内置/已有别名），
+   * 若 kind 不一致则直接报错（同名分类不能同时属于支出与收入，否则分类归并会产生歧义）。
+   */
   addCategory({ name, kind, aliases = [] }) {
     const cat = requireText(name, '分类名', 30)
     if (!['expense', 'income'].includes(kind)) {
       throw new CashbookError('INVALID_PARAM', '分类类型 kind 必须是 expense（支出）或 income（收入）')
     }
-    const list = (Array.isArray(aliases) ? aliases : [aliases]).map((a) => requireText(a, '别名', 30)).slice(0, 20)
-    this.db.prepare(`
-      INSERT INTO categories (name, kind, aliases, is_builtin, sort_order) VALUES (?, ?, ?, 0, 999)
-      ON CONFLICT(name) DO UPDATE SET aliases = excluded.aliases
-    `).run(cat, kind, JSON.stringify(list))
-    return { name: cat, kind, aliases: list }
+    const incoming = (Array.isArray(aliases) ? aliases : [aliases])
+      .filter((a) => typeof a === 'string' && a.trim() !== '')
+      .map((a) => requireText(a, '别名', 30))
+    return this.#tx(() => {
+      const existing = this.db.prepare('SELECT * FROM categories WHERE name = ?').get(cat)
+      if (existing) {
+        if (existing.kind !== kind) {
+          throw new CashbookError(
+            'CATEGORY_KIND_CONFLICT',
+            `分类"${cat}"已存在且类型为 ${existing.kind}，不能按 ${kind} 类型新增同名分类；请换一个分类名，或用 action="alias" 给已有分类追加别名`,
+          )
+        }
+        // 合并别名：保留原有别名，只追加尚未存在的新别名（大小写不敏感去重），最多保留 50 个。
+        const merged = JSON.parse(existing.aliases || '[]')
+        const seen = new Set(merged.map((a) => String(a).toLowerCase()))
+        for (const al of incoming) {
+          const key = al.toLowerCase()
+          if (seen.has(key) || merged.length >= 50) continue
+          seen.add(key)
+          merged.push(al)
+        }
+        this.db.prepare('UPDATE categories SET aliases = ? WHERE name = ?').run(JSON.stringify(merged), cat)
+        return { name: cat, kind: existing.kind, aliases: merged }
+      }
+      const list = []
+      const seen = new Set()
+      for (const al of incoming) {
+        const key = al.toLowerCase()
+        if (seen.has(key) || list.length >= 20) continue
+        seen.add(key)
+        list.push(al)
+      }
+      this.db.prepare(`
+        INSERT INTO categories (name, kind, aliases, is_builtin, sort_order) VALUES (?, ?, ?, 0, 999)
+      `).run(cat, kind, JSON.stringify(list))
+      return { name: cat, kind, aliases: list }
+    })
   }
 
   /** 给已有分类追加一个别名（已存在则不重复）。 */
@@ -654,6 +832,8 @@ export class CashbookStore {
     }
     const idempotencyKey = requireText(input.idempotencyKey, '幂等键 idempotencyKey', 128)
     const occurredOn = input.occurredOn !== undefined ? (parseIsoDate(input.occurredOn), input.occurredOn) : localTodayIso()
+    // 已结账月份锁定：新交易不能记到已结账的月份里（幂等重试除外：先查幂等键，命中直接返回原结果）。
+    this.#assertMonthOpen(occurredOn, '新交易')
     const merchant = input.merchant !== undefined ? requireText(input.merchant, '商户名', 80) : null
     const note = input.note !== undefined ? requireText(input.note, '备注', 200) : null
     const source = input.source ?? 'manual'
@@ -745,6 +925,11 @@ export class CashbookStore {
       const row = this.#findTx(id)
       if (!row) throw new CashbookError('TX_NOT_FOUND', `找不到要修改的交易"${String(id)}"`)
       if (row.voided_at) throw new CashbookError('TX_VOIDED', '该交易已被作废，不能编辑；如需修改请先恢复（action="restore"）')
+      this.#assertMonthOpen(row.occurred_on, '该交易')
+      if (patch.occurredOn !== undefined) {
+        parseIsoDate(patch.occurredOn)
+        this.#assertMonthOpen(patch.occurredOn, '修改后的交易')
+      }
 
       const amountCents = patch.amountCents !== undefined ? patch.amountCents : row.amount_cents
       if (!Number.isInteger(amountCents) || amountCents <= 0 || amountCents > MAX_AMOUNT_CENTS) {
@@ -800,6 +985,7 @@ export class CashbookStore {
     return this.#tx(() => {
       const row = this.#findTx(id)
       if (!row) throw new CashbookError('TX_NOT_FOUND', `找不到交易"${String(id)}"`)
+      this.#assertMonthOpen(row.occurred_on, '该交易')
       if (voided) {
         if (row.voided_at) throw new CashbookError('TX_VOIDED', '该交易已经处于作废状态')
         const why = requireText(reason, '作废原因', 200)
@@ -832,12 +1018,32 @@ export class CashbookStore {
     }
     const key = requireText(idempotencyKey, '幂等键 idempotencyKey', 128)
     return this.#tx(() => {
+      // 幂等保护：先按幂等键查重，再计算差额。
+      // 如果只在 delta === 0 时提前返回，那么首次对账后又发生新交易时，用同一个键重试会重新算出非零差额
+      // 并撞上 idempotency_key 唯一索引，抛出原始 SQLite 错误而不是幂等返回原结果。
+      const existing = this.db.prepare('SELECT * FROM transactions WHERE idempotency_key = ?').get(key)
+      if (existing) {
+        if (existing.source !== 'reconcile') {
+          throw new CashbookError('IDEMPOTENCY_CONFLICT', `幂等键 "${key}" 已被另一笔非对账交易占用，请为本次对账生成新的唯一幂等键`)
+        }
+        // 同一次对账的重试：直接返回原调整交易与当前余额，不再写入新记录。
+        const delta = existing.kind === 'income' ? existing.amount_cents : -existing.amount_cents
+        return {
+          changed: true,
+          duplicated: true,
+          delta_cents: delta,
+          transaction: this.#mapTx(existing),
+          balancesAfter: this.#involvedBalances(existing),
+        }
+      }
       const acc = this.#resolveActiveAccount(account, '对账')
       const current = this.#balanceOf(acc.id).balance_cents
       const delta = actualBalanceCents - current
       if (delta === 0) {
         return { changed: false, account: this.#formatAccount({ ...acc, balance_cents: current }), delta_cents: 0 }
       }
+      const today = localTodayIso()
+      this.#assertMonthOpen(today, '余额调整')
       const id = randomUUID()
       this.db.prepare(`
         INSERT INTO transactions
@@ -905,7 +1111,7 @@ export class CashbookStore {
     const start = `${month}-01`
     // 半开区间 [start, nextMonthStart)：包含本月 1 号，不包含下月 1 号。相比 BETWEEN 不会漏掉或重复跨月边界。
     const nextStart = m === 12 ? `${y + 1}-01-01` : `${y}-${String(m + 1).padStart(2, '0')}-01`
-    const statFilter = `occurred_on >= ? AND occurred_on < ? AND ${ACTIVE} AND source != 'reconcile'`
+    const statFilter = `occurred_on >= ? AND occurred_on < ? AND ${ACTIVE} AND source NOT IN ('reconcile', 'iou')`
 
     const totals = this.db.prepare(`
       SELECT
@@ -1036,8 +1242,8 @@ export class CashbookStore {
       .all(...params, limit)
     const totals = this.db.prepare(`
       SELECT
-        COALESCE(SUM(CASE WHEN kind = 'expense' AND source != 'reconcile' THEN amount_cents ELSE 0 END), 0) AS expense_cents,
-        COALESCE(SUM(CASE WHEN kind = 'income' AND source != 'reconcile' THEN amount_cents ELSE 0 END), 0) AS income_cents
+        COALESCE(SUM(CASE WHEN kind = 'expense' AND source NOT IN ('reconcile', 'iou') THEN amount_cents ELSE 0 END), 0) AS expense_cents,
+        COALESCE(SUM(CASE WHEN kind = 'income' AND source NOT IN ('reconcile', 'iou') THEN amount_cents ELSE 0 END), 0) AS income_cents
       FROM transactions WHERE ${whereSql}
     `).get(...params)
     return {
@@ -1131,35 +1337,42 @@ export class CashbookStore {
     return this.#tx(() => {
       // 逐行判断去重状态：
       // - duplicate_external：外部单号（微信交易单号/支付宝交易号/流水号）在本账本已存在 -> 一定跳过；
-      // - possible_duplicate：同日(±1)、同额、同商户 的已有记录 -> 疑似重复，默认跳过、可显式包含；
+      // - possible_duplicate：与已有记录金额相同、日期相差 ≤2 天、商户名一致/包含/相似 -> 待确认匹配，默认跳过；
       // - new：全新记录。
-      // 注意：所有导入交易在 transactions 表里的 source 都是 'import'（批次来源记录在 import_batches.source），
-      // 所以查外部单号必须按 source = 'import' 查，不能拿批次来源（wechat/alipay）去匹配。
-      const externalStmt = this.db.prepare("SELECT 1 FROM transactions WHERE source = 'import' AND external_id = ? LIMIT 1")
+      // 注意：外部单号去重按“任意来源”查（链接到已有手工交易后，该交易可能仍是 source='manual'）。
+      const externalStmt = this.db.prepare('SELECT 1 FROM transactions WHERE external_id = ? LIMIT 1')
       const seenExternal = new Set()
       const dateCandidates = new Map()
       const candidateFor = (iso) => {
         if (!dateCandidates.has(iso)) {
           const list = this.db.prepare(
-            `SELECT kind, amount_cents, merchant FROM transactions WHERE ${ACTIVE} AND source != 'reconcile' AND occurred_on = ?`,
+            `SELECT id, occurred_on, kind, amount_cents, merchant, note FROM transactions WHERE ${ACTIVE} AND source NOT IN ('reconcile', 'iou') AND occurred_on = ?`,
           ).all(iso)
           dateCandidates.set(iso, list)
         }
         return dateCandidates.get(iso)
       }
-      const isPossibleDuplicate = (row) => {
+      // 候选匹配：金额与方向相同 + 日期相差 ≤2 天 + 商户相似（归一化一致/包含/二元组 Dice ≥ 0.5）。
+      const findCandidates = (row) => {
         const merchant = String(row.merchant ?? '').trim()
-        if (!merchant) return false // 没有商户名不做疑似重复判断，避免同日同额的合法多笔被误杀
-        for (const iso of [shiftIsoDate(row.occurred_on, -1), row.occurred_on, shiftIsoDate(row.occurred_on, 1)]) {
+        if (!merchant) return [] // 没有商户名不做候选匹配，避免同日同额的合法多笔被误杀
+        const hits = []
+        for (let delta = -2; delta <= 2; delta += 1) {
+          const iso = shiftIsoDate(row.occurred_on, delta)
           for (const c of candidateFor(iso)) {
             if (c.kind !== row.kind || c.amount_cents !== row.amount_cents) continue
-            const m = String(c.merchant ?? '').trim()
-            if (!m) continue
-            const same = m === merchant || (merchant.length >= 2 && (m.includes(merchant) || merchant.includes(m)))
-            if (same) return true
+            const sim = merchantSimilarity(merchant, c.merchant)
+            if (!sim) continue
+            hits.push({
+              tx: c,
+              score: sim.score,
+              dayDiff: daysBetweenIso(row.occurred_on, c.occurred_on),
+              reason: `金额相同、日期相差 ${daysBetweenIso(row.occurred_on, c.occurred_on)} 天、${sim.reason}`,
+            })
           }
         }
-        return false
+        hits.sort((a, b) => (b.score - a.score) || (a.dayDiff - b.dayDiff))
+        return hits.slice(0, 3)
       }
 
       const batchId = randomUUID()
@@ -1193,7 +1406,7 @@ export class CashbookStore {
         let dedupe = 'new'
         if (row.external_id && (seenExternal.has(row.external_id) || externalStmt.get(row.external_id))) {
           dedupe = 'duplicate_external'
-        } else if (isPossibleDuplicate(row)) {
+        } else if (findCandidates(row).length > 0) {
           dedupe = 'possible_duplicate'
         }
         if (row.external_id) seenExternal.add(row.external_id)
@@ -1230,7 +1443,39 @@ export class CashbookStore {
     })
   }
 
-  /** 读取一次导入的预览信息（批次统计 + 支付方式分布 + 分类分布 + 3 条脱敏样例）。 */
+  /** 为一条暂存行查找已有交易候选（金额/方向相同、日期相差 ≤2 天、商户相似），供预览展示待确认匹配。 */
+  #findImportCandidates(row) {
+    const merchant = String(row.merchant ?? '').trim()
+    if (!merchant) return []
+    const hits = []
+    for (let delta = -2; delta <= 2; delta += 1) {
+      const iso = shiftIsoDate(row.occurred_on, delta)
+      const list = this.db.prepare(
+        `SELECT id, occurred_on, kind, amount_cents, merchant FROM transactions WHERE ${ACTIVE} AND source NOT IN ('reconcile', 'iou') AND occurred_on = ?`,
+      ).all(iso)
+      for (const c of list) {
+        if (c.kind !== row.kind || c.amount_cents !== row.amount_cents) continue
+        const sim = merchantSimilarity(merchant, c.merchant)
+        if (!sim) continue
+        const dayDiff = daysBetweenIso(row.occurred_on, c.occurred_on)
+        hits.push({
+          transaction_id: c.id,
+          occurred_on: c.occurred_on,
+          kind: c.kind,
+          amount_cents: c.amount_cents,
+          amount_yuan: formatCents(c.amount_cents),
+          merchant: this.#maskMerchant(c.merchant),
+          score: sim.score,
+          day_diff: dayDiff,
+          reason: `金额相同、日期相差 ${dayDiff} 天、${sim.reason}`,
+        })
+      }
+    }
+    hits.sort((a, b) => (b.score - a.score) || (a.day_diff - b.day_diff))
+    return hits.slice(0, 3)
+  }
+
+  /** 读取一次导入的预览信息（批次统计 + 支付方式分布 + 分类分布 + 脱敏样例 + 待确认候选匹配）。 */
   getImportPreview(batchId) {
     const batch = this.#getBatch(batchId)
     if (!batch) throw new CashbookError('IMPORT_BATCH_NOT_FOUND', `找不到导入批次 "${String(batchId)}"`)
@@ -1292,6 +1537,19 @@ export class CashbookStore {
         merchant: this.#maskMerchant(s.merchant),
         category: this.#classifyImportCategory(s.kind, s.merchant, s.category_hint),
       })),
+      // 待确认匹配（对账工作流）：列出疑似重复行及其候选已有交易，供用户决定跳过、导入还是链接到已有交易。
+      // 为控制上下文体积最多展示 10 条疑似重复行；商户名沿用脱敏口径。
+      candidate_matches: staging
+        .filter((s) => s.dedupe_status === 'possible_duplicate')
+        .slice(0, 10)
+        .map((s) => ({
+          row_no: s.row_no,
+          occurred_on: s.occurred_on,
+          kind: s.kind,
+          amount_yuan: formatCents(s.amount_cents),
+          merchant: this.#maskMerchant(s.merchant),
+          candidates: this.#findImportCandidates(s),
+        })),
     }
   }
 
@@ -1299,9 +1557,13 @@ export class CashbookStore {
    * 提交导入（commit 阶段）：把暂存行在【单个事务】里写成正式交易。
    * 账户解析顺序：支付方式精确映射(account_map) → 大小写不敏感映射 → 恰好等于某个账户名 → default_account。
    * 任何待导入行无法解析账户时整批拒绝（先校验后写入，不会写一半）。
-   * @param {{ batchId: string, accountMap?: Record<string,string>, defaultAccount?: string, includePossibleDuplicates?: boolean }} input
+   * @param {{
+   *   batchId: string, accountMap?: Record<string,string>, defaultAccount?: string,
+   *   includePossibleDuplicates?: boolean,
+   *   links?: Array<{ rowNo: number, txId: string }>,
+   * }} input links：把指定暂存行“链接”到已有交易（不新建交易，只给已有交易补上外部单号），用于对账匹配。
    */
-  commitImport({ batchId, accountMap = {}, defaultAccount, includePossibleDuplicates = false }) {
+  commitImport({ batchId, accountMap = {}, defaultAccount, includePossibleDuplicates = false, links = [] }) {
     return this.#tx(() => {
       const batch = this.#getBatch(batchId)
       if (!batch) throw new CashbookError('IMPORT_BATCH_NOT_FOUND', `找不到导入批次 "${String(batchId)}"`)
@@ -1326,10 +1588,52 @@ export class CashbookStore {
         return defaultAccount ?? null
       }
 
-      // 第一步：全量预检（账户映射），任何一笔无法解析都整批拒绝，避免“导了一半”。
+      // 第一步之一：预检“链接到已有交易”的决策（对账匹配）：行必须存在、交易有效且金额/方向一致、日期相差 ≤2 天。
+      const linkMap = new Map()
+      for (const item of Array.isArray(links) ? links : []) {
+        if (!item || !Number.isInteger(item.rowNo) || typeof item.txId !== 'string' || item.txId.trim() === '') {
+          throw new CashbookError('IMPORT_LINK_INVALID', 'links 每项必须包含整数 rowNo 与非空 txId')
+        }
+        if (linkMap.has(item.rowNo)) {
+          throw new CashbookError('IMPORT_LINK_INVALID', `暂存行 ${item.rowNo} 被重复指定链接`)
+        }
+        linkMap.set(item.rowNo, item.txId.trim())
+      }
+      const linkedPlan = []
+      const linkedTxIds = new Set()
+      for (const [rowNo, txId] of linkMap) {
+        const row = staging.find((s) => s.row_no === rowNo)
+        if (!row) throw new CashbookError('IMPORT_LINK_INVALID', `找不到第 ${rowNo} 行暂存记录，无法链接`)
+        if (row.dedupe_status === 'duplicate_external') {
+          throw new CashbookError('IMPORT_LINK_INVALID', `第 ${rowNo} 行外部单号已导入过（duplicate_external），不能再次链接`)
+        }
+        const tx = this.db.prepare('SELECT * FROM transactions WHERE id = ?').get(txId)
+        if (!tx) throw new CashbookError('IMPORT_LINK_INVALID', `要链接的交易 "${txId}" 不存在`)
+        if (tx.voided_at) throw new CashbookError('IMPORT_LINK_INVALID', `要链接的交易 "${txId}" 已作废，不能链接`)
+        if (tx.kind !== row.kind || tx.amount_cents !== row.amount_cents) {
+          throw new CashbookError('IMPORT_LINK_INVALID', `第 ${rowNo} 行（${row.kind} ¥${formatCents(row.amount_cents)}）与交易 "${txId}"（${tx.kind} ¥${formatCents(tx.amount_cents)}）金额或方向不一致，不能链接`)
+        }
+        if (daysBetweenIso(tx.occurred_on, row.occurred_on) > 2) {
+          throw new CashbookError('IMPORT_LINK_INVALID', `第 ${rowNo} 行与交易 "${txId}" 日期相差超过 2 天，不能链接`)
+        }
+        if (tx.external_id && tx.external_id !== row.external_id) {
+          throw new CashbookError('IMPORT_LINK_INVALID', `交易 "${txId}" 已关联其他外部单号（${tx.external_id}），不能重复链接`)
+        }
+        if (row.external_id) {
+          const other = this.db.prepare('SELECT id FROM transactions WHERE external_id = ? AND id != ? LIMIT 1').get(row.external_id, tx.id)
+          if (other) throw new CashbookError('IMPORT_LINK_INVALID', `外部单号 ${row.external_id} 已被另一笔交易（${other.id}）占用`)
+        }
+        if (linkedTxIds.has(tx.id)) throw new CashbookError('IMPORT_LINK_INVALID', `交易 "${txId}" 被多行暂存记录重复链接`)
+        this.#assertMonthOpen(tx.occurred_on, '被链接交易')
+        linkedTxIds.add(tx.id)
+        linkedPlan.push({ row, tx })
+      }
+
+      // 第一步之二：全量预检（账户映射），任何一笔无法解析都整批拒绝，避免“导了一半”。
       const pending = []
       const unmapped = new Map()
       for (const row of staging) {
+        if (linkMap.has(row.row_no)) continue // 已指定链接到已有交易，不新建交易
         if (row.dedupe_status === 'duplicate_external') continue
         if (row.dedupe_status === 'possible_duplicate' && !includePossibleDuplicates) continue
         const name = resolveAccountName(row)
@@ -1347,6 +1651,8 @@ export class CashbookStore {
           `有 ${[...unmapped.values()].reduce((a, b) => a + b, 0)} 笔交易的支付方式没有映射到账本账户：${list}。请在 account_map 里补充映射（键=支付方式原文，值=账户名），或提供 default_account。`,
         )
       }
+      // 已结账月份锁定：任何待入账行落在已结账月份，整批拒绝（不写一半）。
+      for (const { row } of pending) this.#assertMonthOpen(row.occurred_on, '导入交易')
 
       // 第二步：正式写入（单事务内）。
       const now = new Date().toISOString()
@@ -1356,6 +1662,10 @@ export class CashbookStore {
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'import', ?, ?)
       `)
       let imported = 0
+      // 按【实际入账】的行重新累计收入/支出：提交时可能因为 includePossibleDuplicates=true 多入账，
+      // 或因并发外部单号冲突被跳过，批次统计必须以最终写入结果为准，否则与导入记录展示不一致。
+      let importedIncomeCents = 0
+      let importedExpenseCents = 0
       for (const { row, accountName } of pending) {
         const account = this.#resolveActiveAccount(accountName, '导入')
         const category = this.#classifyImportCategory(row.kind, row.merchant, row.category_hint)
@@ -1376,13 +1686,25 @@ export class CashbookStore {
         }
         this.db.prepare('UPDATE import_staging SET import_status = ?, tx_id = ? WHERE id = ?').run('imported', id, row.id)
         imported += 1
+        if (row.kind === 'income') importedIncomeCents += row.amount_cents
+        else importedExpenseCents += row.amount_cents
+      }
+      // 链接到已有交易：不新建交易，只给已有交易补上外部单号（不改 source，因此回滚本批次不会作废它）。
+      let linked = 0
+      const updateLinkedTx = this.db.prepare('UPDATE transactions SET external_id = ?, updated_at = ? WHERE id = ?')
+      const markStaging = this.db.prepare('UPDATE import_staging SET import_status = ?, tx_id = ? WHERE id = ?')
+      for (const { row, tx } of linkedPlan) {
+        if (!tx.external_id) updateLinkedTx.run(row.external_id || null, now, tx.id)
+        markStaging.run('imported', tx.id, row.id)
+        linked += 1
       }
       this.db.prepare("UPDATE import_staging SET import_status = 'skipped' WHERE batch_id = ? AND import_status = 'pending'").run(batch.id)
-      this.db.prepare("UPDATE import_batches SET status = 'committed', committed_at = ?, imported_count = ? WHERE id = ?")
-        .run(now, imported, batch.id)
+      this.db.prepare("UPDATE import_batches SET status = 'committed', committed_at = ?, imported_count = ?, income_cents = ?, expense_cents = ?, linked_count = ? WHERE id = ?")
+        .run(now, imported, importedIncomeCents, importedExpenseCents, linked, batch.id)
       return {
         batch_id: batch.id,
         imported_count: imported,
+        linked_count: linked,
         total_valid_rows: staging.length,
         source: batch.source,
         file_name: batch.file_name,
@@ -1428,6 +1750,7 @@ export class CashbookStore {
         total_rows: b.total_rows,
         skipped_count: b.skipped_count,
         imported_count: b.imported_count,
+        linked_count: b.linked_count ?? 0,
         date_min: b.date_min ?? '',
         date_max: b.date_max ?? '',
         income_cents: b.income_cents,
@@ -1599,6 +1922,14 @@ export class CashbookStore {
         // 不能提前推进 last_generated_month，否则这个月到了 20 号再同步时会以为“已生成过”而漏掉这一笔。
         // 直接跳出循环，等真正到期后再由下一次同步补齐。
         if (!due) break
+        // 已结账月份不能再写入：跳过该月并推进游标，避免游标卡在锁定月份导致后续月份永远补不上。
+        if (this.isMonthClosed(cursor)) {
+          skipped.push({ rule: rule.title, reason: `月份 ${cursor} 已结账锁定，已跳过该月` })
+          this.db.prepare('UPDATE recurring_rules SET last_generated_month = ?, updated_at = ? WHERE id = ?')
+            .run(cursor, new Date().toISOString(), rule.id)
+          cursor = addMonths(cursor, 1)
+          continue
+        }
         try {
           const res = this.recordTransaction({
             kind: rule.kind,
@@ -1664,6 +1995,488 @@ export class CashbookStore {
       }
     }
     return { from: today, days, count: events.length, events }
+  }
+
+  // ---------- 信用卡账期（v0.5.0） ----------
+
+  /**
+   * 按信用卡账单周期汇总某期账单。
+   * 账期定义（以账单日 D 为例）：账单月 M 的账期 = 上月 D 日的次日 ~ 本月 D 日（含两端）。
+   * 例：账单日 5 号，2027-02 账单覆盖 2027-01-06 ~ 2027-02-05；还款日 23 号则为 2027-02-23。
+   * 若还款日 ≤ 账单日（如账单 25 号、还款 10 号），还款日落在下一个自然月。
+   */
+  creditStatement({ account, statementMonth } = {}) {
+    const target = requireText(account, '账户名', 40)
+    const acc = this.db.prepare('SELECT * FROM accounts WHERE name = ? OR id = ? ORDER BY (name = ?) DESC LIMIT 1')
+      .get(target, target, target)
+    if (!acc) throw new CashbookError('ACCOUNT_NOT_FOUND', `账户"${target}"不存在`)
+    if (acc.type !== 'credit') {
+      throw new CashbookError('INVALID_ACCOUNT_TYPE', `只有信用账户（credit）支持账期查询，"${acc.name}" 是 ${acc.type} 账户`)
+    }
+    if (acc.billing_day === null || acc.billing_day === undefined || acc.due_day === null || acc.due_day === undefined) {
+      throw new CashbookError('CREDIT_DAYS_MISSING', `信用账户"${acc.name}"尚未设置账单日/还款日，请先用 cashbook_manage_account 设置 billing_day 与 due_day`)
+    }
+    const today = localTodayIso()
+    const thisMonth = today.slice(0, 7)
+    const todayDay = Number(today.slice(8, 10))
+    // 默认账单月：今天还没到账单日 → 本期账单月就是本月；已过账单日 → 下一个账单月（当前未出账周期）。
+    const month = statementMonth !== undefined
+      ? statementMonth
+      : (todayDay <= acc.billing_day ? thisMonth : addMonths(thisMonth, 1))
+    if (!isValidMonth(month)) {
+      throw new CashbookError('INVALID_MONTH', `账单月 statement_month 格式必须是 YYYY-MM，收到 "${String(statementMonth)}"`)
+    }
+    const prev = addMonths(month, -1)
+    const prevBilling = dayInMonthIso(Number(prev.slice(0, 4)), Number(prev.slice(5, 7)), acc.billing_day)
+    const periodStart = shiftIsoDate(prevBilling, 1)
+    const periodEnd = dayInMonthIso(Number(month.slice(0, 4)), Number(month.slice(5, 7)), acc.billing_day)
+    let dueDate
+    if (acc.due_day > acc.billing_day) {
+      dueDate = dayInMonthIso(Number(month.slice(0, 4)), Number(month.slice(5, 7)), acc.due_day)
+    } else {
+      const next = addMonths(month, 1)
+      dueDate = dayInMonthIso(Number(next.slice(0, 4)), Number(next.slice(5, 7)), acc.due_day)
+    }
+
+    const openingCents = this.#balanceAsOf(acc.id, shiftIsoDate(periodStart, -1))
+    const closingCents = this.#balanceAsOf(acc.id, periodEnd)
+    const currentCents = this.#balanceOf(acc.id).balance_cents
+    const agg = this.db.prepare(`
+      SELECT
+        COALESCE(SUM(CASE WHEN kind = 'expense' AND source NOT IN ('reconcile', 'iou') AND account_id = ? THEN amount_cents ELSE 0 END), 0) AS purchases_cents,
+        COALESCE(SUM(CASE WHEN kind = 'income' AND source NOT IN ('reconcile', 'iou') AND account_id = ? THEN amount_cents ELSE 0 END), 0) AS refunds_cents,
+        COALESCE(SUM(CASE WHEN kind = 'transfer' AND to_account_id = ? THEN amount_cents ELSE 0 END), 0) AS payments_cents,
+        COALESCE(SUM(CASE WHEN kind = 'transfer' AND from_account_id = ? THEN amount_cents ELSE 0 END), 0) AS transfers_out_cents,
+        COALESCE(SUM(CASE WHEN source = 'reconcile' AND (account_id = ? OR from_account_id = ? OR to_account_id = ?)
+          THEN CASE WHEN kind = 'income' THEN amount_cents ELSE -amount_cents END ELSE 0 END), 0) AS adjustments_cents,
+        COALESCE(SUM(CASE WHEN source = 'iou' AND (account_id = ? OR from_account_id = ? OR to_account_id = ?)
+          THEN CASE WHEN kind = 'income' THEN amount_cents ELSE -amount_cents END ELSE 0 END), 0) AS iou_net_cents,
+        SUM(CASE WHEN (account_id = ? OR from_account_id = ? OR to_account_id = ?) THEN 1 ELSE 0 END) AS tx_count
+      FROM transactions
+      WHERE ${ACTIVE} AND occurred_on >= ? AND occurred_on <= ?
+    `).get(
+      acc.id, acc.id, acc.id, acc.id,
+      acc.id, acc.id, acc.id,
+      acc.id, acc.id, acc.id,
+      acc.id, acc.id, acc.id,
+      periodStart, periodEnd,
+    )
+    const cats = this.db.prepare(`
+      SELECT category, SUM(amount_cents) AS total_cents, COUNT(*) AS cnt
+      FROM transactions
+      WHERE ${ACTIVE} AND kind = 'expense' AND account_id = ? AND source NOT IN ('reconcile', 'iou')
+        AND occurred_on >= ? AND occurred_on <= ?
+      GROUP BY category ORDER BY total_cents DESC, category ASC LIMIT 10
+    `).all(acc.id, periodStart, periodEnd)
+    const statementDueCents = closingCents < 0 ? -closingCents : 0
+    const currentDebtCents = currentCents < 0 ? -currentCents : 0
+    return {
+      account: acc.name,
+      statement_month: month,
+      period_start: periodStart,
+      period_end: periodEnd,
+      due_date: dueDate,
+      opening_balance_cents: openingCents,
+      opening_balance_yuan: formatCents(openingCents),
+      closing_balance_cents: closingCents,
+      closing_balance_yuan: formatCents(closingCents),
+      statement_due_cents: statementDueCents,
+      statement_due_yuan: formatCents(statementDueCents),
+      current_balance_cents: currentCents,
+      current_balance_yuan: formatCents(currentCents),
+      current_debt_cents: currentDebtCents,
+      current_debt_yuan: formatCents(currentDebtCents),
+      purchases_cents: agg.purchases_cents ?? 0,
+      purchases_yuan: formatCents(agg.purchases_cents ?? 0),
+      refunds_cents: agg.refunds_cents ?? 0,
+      refunds_yuan: formatCents(agg.refunds_cents ?? 0),
+      payments_cents: agg.payments_cents ?? 0,
+      payments_yuan: formatCents(agg.payments_cents ?? 0),
+      transfers_out_cents: agg.transfers_out_cents ?? 0,
+      transfers_out_yuan: formatCents(agg.transfers_out_cents ?? 0),
+      adjustments_cents: agg.adjustments_cents ?? 0,
+      adjustments_yuan: formatCents(agg.adjustments_cents ?? 0),
+      iou_net_cents: agg.iou_net_cents ?? 0,
+      iou_net_yuan: formatCents(agg.iou_net_cents ?? 0),
+      transaction_count: agg.tx_count ?? 0,
+      categories: cats.map((c) => ({
+        category: c.category,
+        expense_cents: c.total_cents,
+        expense_yuan: formatCents(c.total_cents),
+        count: c.cnt,
+      })),
+    }
+  }
+
+  // ---------- 应收应付（v0.5.0） ----------
+
+  #mapIou(row) {
+    const remaining = row.amount_cents - row.settled_cents
+    return {
+      id: row.id,
+      kind: row.kind,
+      title: row.title,
+      counterparty: row.counterparty ?? '',
+      amount_cents: row.amount_cents,
+      amount_yuan: formatCents(row.amount_cents),
+      settled_cents: row.settled_cents,
+      settled_yuan: formatCents(row.settled_cents),
+      remaining_cents: remaining,
+      remaining_yuan: formatCents(remaining),
+      status: row.status,
+      occurred_on: row.occurred_on,
+      due_on: row.due_on ?? '',
+      note: row.note ?? '',
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    }
+  }
+
+  /** 列出应收应付台账（默认只看未结清 open），并给出全部未结清的应收/应付合计。 */
+  listIous({ kind, status = 'open', limit = 50 } = {}) {
+    if (kind !== undefined && !IOU_KINDS.includes(kind)) {
+      throw new CashbookError('INVALID_PARAM', `kind 必须是 ${IOU_KINDS.join(' / ')}`)
+    }
+    if (status !== 'all' && !IOU_STATUSES.includes(status)) {
+      throw new CashbookError('INVALID_PARAM', `status 必须是 all / ${IOU_STATUSES.join(' / ')}`)
+    }
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+      throw new CashbookError('INVALID_LIMIT', `limit 必须是 1~100 之间的整数，收到 ${String(limit)}`)
+    }
+    const where = []
+    const params = []
+    if (kind !== undefined) { where.push('kind = ?'); params.push(kind) }
+    if (status !== 'all') { where.push('status = ?'); params.push(status) }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''
+    const rows = this.db.prepare(`SELECT * FROM ious ${whereSql} ORDER BY (status = 'open') DESC, COALESCE(due_on, '9999-12-31') ASC, occurred_on DESC, rowid DESC LIMIT ?`)
+      .all(...params, limit)
+    const totals = this.db.prepare(`
+      SELECT kind, COALESCE(SUM(amount_cents - settled_cents), 0) AS remaining_cents
+      FROM ious WHERE status = 'open' GROUP BY kind
+    `).all()
+    const receivable = totals.find((t) => t.kind === 'receivable')?.remaining_cents ?? 0
+    const payable = totals.find((t) => t.kind === 'payable')?.remaining_cents ?? 0
+    return {
+      count: rows.length,
+      items: rows.map((r) => this.#mapIou(r)),
+      summary: {
+        receivable_remaining_cents: receivable,
+        receivable_remaining_yuan: formatCents(receivable),
+        payable_remaining_cents: payable,
+        payable_remaining_yuan: formatCents(payable),
+      },
+    }
+  }
+
+  /**
+   * 新建一笔应收（别人欠我：垫付/待报销）或应付（我欠别人：借入）。
+   * 提供 account 时同时生成一笔 source='iou' 的资金交易（不计入收支统计，只改账户余额）：
+   *   receivable：从账户流出（kind=expense）；payable：流入账户（kind=income）。
+   * 不提供 account 则只做台账（例如报销：支出已单独记过，这里只登记“待收回多少”）。
+   */
+  createIou({ kind, title, counterparty, amountCents, occurredOn, dueOn, note, account }) {
+    if (!IOU_KINDS.includes(kind)) throw new CashbookError('INVALID_PARAM', 'kind 必须是 receivable（应收）或 payable（应付）')
+    const name = requireText(title, '应收应付名称', 60)
+    const party = counterparty !== undefined && counterparty !== null && String(counterparty).trim() !== ''
+      ? requireText(counterparty, '对方名称', 60) : ''
+    if (!Number.isInteger(amountCents) || amountCents <= 0 || amountCents > MAX_AMOUNT_CENTS) {
+      throw new CashbookError('INVALID_AMOUNT', `金额必须为正整数分，收到 ${String(amountCents)}`)
+    }
+    const occurred = occurredOn !== undefined ? (parseIsoDate(occurredOn), occurredOn) : localTodayIso()
+    let due = null
+    if (dueOn !== undefined && dueOn !== null && String(dueOn).trim() !== '') {
+      parseIsoDate(dueOn)
+      if (dueOn < occurred) throw new CashbookError('INVALID_DATE', `到期日 ${dueOn} 不能早于发生日 ${occurred}`)
+      due = dueOn
+    }
+    const memo = note !== undefined && note !== null && String(note).trim() !== '' ? requireText(note, '备注', 200) : null
+    return this.#tx(() => {
+      this.#assertMonthOpen(occurred, '应收应付')
+      const acc = account !== undefined && account !== null && String(account).trim() !== ''
+        ? this.#resolveActiveAccount(account, '应收应付账户') : null
+      const id = randomUUID()
+      const now = new Date().toISOString()
+      let txRow = null
+      if (acc) {
+        const txId = randomUUID()
+        const txKind = kind === 'receivable' ? 'expense' : 'income'
+        const category = kind === 'receivable' ? '应收垫付' : '应付借入'
+        this.db.prepare(`
+          INSERT INTO transactions
+            (id, idempotency_key, kind, amount_cents, account_id, category, merchant, note, occurred_on, created_at, source)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'iou')
+        `).run(
+          txId, `iou-create:${id}`, txKind, amountCents, acc.id, category,
+          party || null, `${kind === 'receivable' ? '应收' : '应付'}：${name}`, occurred, now,
+        )
+        txRow = this.db.prepare('SELECT * FROM transactions WHERE id = ?').get(txId)
+      }
+      this.db.prepare(`
+        INSERT INTO ious (id, kind, title, counterparty, amount_cents, settled_cents, status, occurred_on, due_on, note, create_tx_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, 0, 'open', ?, ?, ?, ?, ?, ?)
+      `).run(id, kind, name, party, amountCents, occurred, due, memo, txRow?.id ?? null, now, now)
+      const iou = this.#mapIou(this.db.prepare('SELECT * FROM ious WHERE id = ?').get(id))
+      const out = { iou }
+      if (txRow) {
+        out.transaction = this.#mapTx(txRow)
+        out.balancesAfter = this.#involvedBalances(txRow)
+      }
+      return out
+    })
+  }
+
+  /**
+   * 核销（收回/归还）一笔应收应付的部分或全部金额。
+   * 提供 account 时生成一笔 source='iou' 的交易反映资金回流/流出（不计入收支统计）。
+   */
+  settleIou({ id, amountCents, account, occurredOn, note }) {
+    const key = requireText(id, '应收应付 id', 64)
+    if (!Number.isInteger(amountCents) || amountCents <= 0 || amountCents > MAX_AMOUNT_CENTS) {
+      throw new CashbookError('INVALID_AMOUNT', `核销金额必须为正整数分，收到 ${String(amountCents)}`)
+    }
+    const occurred = occurredOn !== undefined ? (parseIsoDate(occurredOn), occurredOn) : localTodayIso()
+    const memo = note !== undefined && note !== null && String(note).trim() !== '' ? requireText(note, '备注', 200) : null
+    return this.#tx(() => {
+      const row = this.db.prepare('SELECT * FROM ious WHERE id = ?').get(key)
+      if (!row) throw new CashbookError('IOU_NOT_FOUND', `找不到应收应付记录 "${key}"`)
+      if (row.status === 'voided') throw new CashbookError('IOU_VOIDED', '该应收应付已作废，不能核销')
+      if (row.status === 'settled') throw new CashbookError('IOU_SETTLED', '该应收应付已全部结清')
+      const remaining = row.amount_cents - row.settled_cents
+      if (amountCents > remaining) {
+        throw new CashbookError('IOU_OVER_SETTLE', `核销金额 ¥${formatCents(amountCents)} 超过剩余未结金额 ¥${formatCents(remaining)}`)
+      }
+      this.#assertMonthOpen(occurred, '核销')
+      const acc = account !== undefined && account !== null && String(account).trim() !== ''
+        ? this.#resolveActiveAccount(account, '核销账户') : null
+      const now = new Date().toISOString()
+      const settlementId = randomUUID()
+      let txRow = null
+      if (acc) {
+        const txId = randomUUID()
+        // receivable 收回 → 资金流入账户（income）；payable 还款 → 资金流出账户（expense）
+        const txKind = row.kind === 'receivable' ? 'income' : 'expense'
+        const category = row.kind === 'receivable' ? '应收收回' : '应付还款'
+        this.db.prepare(`
+          INSERT INTO transactions
+            (id, idempotency_key, kind, amount_cents, account_id, category, merchant, note, occurred_on, created_at, source)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'iou')
+        `).run(
+          txId, `iou-settle:${settlementId}`, txKind, amountCents, acc.id, category,
+          row.counterparty || null, `${row.kind === 'receivable' ? '收回' : '还款'}：${row.title}`, occurred, now,
+        )
+        txRow = this.db.prepare('SELECT * FROM transactions WHERE id = ?').get(txId)
+      }
+      this.db.prepare(`
+        INSERT INTO iou_settlements (id, iou_id, amount_cents, account_id, tx_id, occurred_on, note, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(settlementId, row.id, amountCents, acc?.id ?? null, txRow?.id ?? null, occurred, memo, now)
+      const settled = row.settled_cents + amountCents
+      const status = settled === row.amount_cents ? 'settled' : 'open'
+      this.db.prepare('UPDATE ious SET settled_cents = ?, status = ?, updated_at = ? WHERE id = ?').run(settled, status, now, row.id)
+      const iou = this.#mapIou(this.db.prepare('SELECT * FROM ious WHERE id = ?').get(row.id))
+      const out = {
+        iou,
+        settlement: {
+          id: settlementId,
+          amount_cents: amountCents,
+          amount_yuan: formatCents(amountCents),
+          occurred_on: occurred,
+          note: memo ?? '',
+        },
+      }
+      if (txRow) {
+        out.transaction = this.#mapTx(txRow)
+        out.balancesAfter = this.#involvedBalances(txRow)
+      }
+      return out
+    })
+  }
+
+  /** 作废一笔尚未发生核销的应收应付（同时作废创建时生成的资金交易，恢复账户余额）。 */
+  voidIou({ id, reason }) {
+    const key = requireText(id, '应收应付 id', 64)
+    const why = requireText(reason, '作废原因', 200)
+    return this.#tx(() => {
+      const row = this.db.prepare('SELECT * FROM ious WHERE id = ?').get(key)
+      if (!row) throw new CashbookError('IOU_NOT_FOUND', `找不到应收应付记录 "${key}"`)
+      if (row.status === 'voided') throw new CashbookError('IOU_VOIDED', '该应收应付已经作废')
+      if (row.settled_cents > 0) {
+        throw new CashbookError('IOU_HAS_SETTLEMENTS', '该应收应付已有核销记录，不能直接作废；请核对核销记录后处理')
+      }
+      this.#assertMonthOpen(row.occurred_on, '应收应付')
+      const now = new Date().toISOString()
+      let txRow = null
+      if (row.create_tx_id) {
+        const tx = this.db.prepare('SELECT * FROM transactions WHERE id = ?').get(row.create_tx_id)
+        if (tx && !tx.voided_at) {
+          this.db.prepare('UPDATE transactions SET voided_at = ?, void_reason = ?, updated_at = ? WHERE id = ?')
+            .run(now, `作废应收应付：${why}`, now, tx.id)
+          txRow = this.db.prepare('SELECT * FROM transactions WHERE id = ?').get(tx.id)
+        }
+      }
+      this.db.prepare("UPDATE ious SET status = 'voided', updated_at = ? WHERE id = ?").run(now, row.id)
+      const iou = this.#mapIou(this.db.prepare('SELECT * FROM ious WHERE id = ?').get(row.id))
+      const out = { iou }
+      if (txRow) {
+        out.voidedTransaction = this.#mapTx(txRow)
+        out.balancesAfter = this.#involvedBalances(txRow)
+      }
+      return out
+    })
+  }
+
+  // ---------- 月度结账（v0.5.0） ----------
+
+  /** 结账锁定某个月份，并把当月汇总快照存入 period_closes。 */
+  closeMonth({ month, note } = {}) {
+    if (!isValidMonth(month)) {
+      throw new CashbookError('INVALID_MONTH', `月份 month 格式必须是 YYYY-MM，收到 "${String(month)}"`)
+    }
+    const currentMonth = localTodayIso().slice(0, 7)
+    if (month > currentMonth) {
+      throw new CashbookError('INVALID_MONTH', `不能对尚未到来的月份 ${month} 结账`)
+    }
+    const memo = note !== undefined && note !== null && String(note).trim() !== '' ? requireText(note, '结账备注', 200) : ''
+    return this.#tx(() => {
+      const existing = this.db.prepare('SELECT month FROM period_closes WHERE month = ?').get(month)
+      if (existing) throw new CashbookError('PERIOD_ALREADY_CLOSED', `月份 ${month} 已经结账，如需重结请先 reopen`)
+      const snapshot = this.summary({ month })
+      const now = new Date().toISOString()
+      this.db.prepare('INSERT INTO period_closes (month, closed_at, note, summary_json) VALUES (?, ?, ?, ?)')
+        .run(month, now, memo, JSON.stringify(snapshot))
+      return { month, closed_at: now, note: memo, summary: snapshot }
+    })
+  }
+
+  /** 重新打开已结账月份（必须填写原因，便于审计）。 */
+  reopenMonth({ month, reason } = {}) {
+    if (!isValidMonth(month)) {
+      throw new CashbookError('INVALID_MONTH', `月份 month 格式必须是 YYYY-MM，收到 "${String(month)}"`)
+    }
+    const why = requireText(reason, '重新打开原因', 200)
+    return this.#tx(() => {
+      const row = this.db.prepare('SELECT * FROM period_closes WHERE month = ?').get(month)
+      if (!row) throw new CashbookError('PERIOD_NOT_CLOSED', `月份 ${month} 尚未结账`)
+      this.db.prepare('DELETE FROM period_closes WHERE month = ?').run(month)
+      return { month, reopened: true, previous_closed_at: row.closed_at, reason: why }
+    })
+  }
+
+  /** 列出已结账月份（含结账时的收支快照摘要）。 */
+  listClosedMonths({ limit = 24 } = {}) {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 120) {
+      throw new CashbookError('INVALID_LIMIT', `limit 必须是 1~120 之间的整数，收到 ${String(limit)}`)
+    }
+    return this.db.prepare('SELECT * FROM period_closes ORDER BY month DESC LIMIT ?').all(limit)
+      .map((r) => {
+        let snap = {}
+        try { snap = JSON.parse(r.summary_json ?? '{}') } catch { snap = {} }
+        return {
+          month: r.month,
+          closed_at: r.closed_at,
+          note: r.note ?? '',
+          income_cents: snap.income_cents ?? 0,
+          income_yuan: formatCents(snap.income_cents ?? 0),
+          expense_cents: snap.expense_cents ?? 0,
+          expense_yuan: formatCents(snap.expense_cents ?? 0),
+          net_cents: snap.net_cents ?? 0,
+          net_yuan: formatCents(snap.net_cents ?? 0),
+        }
+      })
+  }
+
+  // ---------- 每日摘要（v0.5.0，供定时任务/自动化调用） ----------
+
+  /**
+   * 汇总“今天需要关注的事”：未来 N 天账单日/还款日、即将到期的定期规则、预算预警、逾期/临期应收应付、
+   * 月末/月初结账提醒、待确认导入批次。纯只读，不写库，供 DSH 定时任务每日/每周调用一次即可。
+   */
+  digest({ days = 7, todayIso } = {}) {
+    if (!Number.isInteger(days) || days < 1 || days > 30) {
+      throw new CashbookError('INVALID_DAYS', `days 必须是 1~30 之间的整数，收到 ${String(days)}`)
+    }
+    const today = todayIso !== undefined ? (parseIsoDate(todayIso), todayIso) : localTodayIso()
+    const month = today.slice(0, 7)
+    const endDate = shiftIsoDate(today, days)
+    const todayDay = Number(today.slice(8, 10))
+    const bills = this.upcomingBills({ days, fromDateIso: today }).events
+    const recurringDue = []
+    for (const rule of this.listRecurringRules()) {
+      let ym = month
+      let date = dayInMonthIso(Number(ym.slice(0, 4)), Number(ym.slice(5, 7)), rule.day_of_month)
+      if (date < today) {
+        ym = addMonths(month, 1)
+        date = dayInMonthIso(Number(ym.slice(0, 4)), Number(ym.slice(5, 7)), rule.day_of_month)
+      }
+      if (date > endDate) continue
+      const generated = Boolean(rule.last_generated_month) && rule.last_generated_month >= ym
+      recurringDue.push({
+        rule_id: rule.id,
+        title: rule.title,
+        kind: rule.kind,
+        amount_cents: rule.amount_cents,
+        amount_yuan: rule.amount_yuan,
+        date,
+        day_of_month: rule.day_of_month,
+        generated,
+      })
+    }
+    const summary = this.summary({ month })
+    const budgetAlerts = summary.budgets
+      .filter((b) => b.over_budget || b.used_percent >= 80)
+      .map((b) => ({
+        category: b.category,
+        budget_cents: b.budget_cents,
+        budget_yuan: b.budget_yuan,
+        spent_cents: b.spent_cents,
+        spent_yuan: b.spent_yuan,
+        used_percent: b.used_percent,
+        over_budget: b.over_budget,
+      }))
+    const openIous = this.listIous({ status: 'open', limit: 100 }).items
+    const iouDue = openIous
+      .filter((i) => i.due_on && i.due_on <= endDate)
+      .sort((a, b) => (a.due_on < b.due_on ? -1 : a.due_on > b.due_on ? 1 : 0))
+      .map((i) => ({
+        id: i.id,
+        kind: i.kind,
+        title: i.title,
+        counterparty: i.counterparty,
+        remaining_cents: i.remaining_cents,
+        remaining_yuan: i.remaining_yuan,
+        due_on: i.due_on,
+        overdue: i.due_on < today,
+      }))
+    const monthClosed = this.isMonthClosed(month)
+    const reminders = []
+    if (bills.length > 0) reminders.push(`未来 ${days} 天有 ${bills.length} 个信用卡账单日/还款日`)
+    const pendingRecurring = recurringDue.filter((r) => !r.generated && r.date <= today)
+    if (pendingRecurring.length > 0) reminders.push(`有 ${pendingRecurring.length} 条定期规则已到记账日但尚未生成（可执行 cashbook_recurring action="sync"）`)
+    if (budgetAlerts.length > 0) reminders.push(`有 ${budgetAlerts.length} 个预算已用超 80% 或已超支`)
+    const overdueIous = iouDue.filter((i) => i.overdue)
+    if (overdueIous.length > 0) reminders.push(`有 ${overdueIous.length} 笔应收应付已逾期未结清`)
+    if (!monthClosed) {
+      const lastDay = daysInMonth(Number(month.slice(0, 4)), Number(month.slice(5, 7)))
+      if (todayDay >= lastDay - 2) reminders.push(`本月即将结束（${today}），尚未结账，可用 cashbook_close 执行月末结账`)
+      if (todayDay <= 3) {
+        const prev = addMonths(month, -1)
+        if (!this.isMonthClosed(prev)) reminders.push(`上月（${prev}）尚未结账，可用 cashbook_close 补结账`)
+      }
+    }
+    const stagedBatches = this.db.prepare("SELECT COUNT(*) AS n FROM import_batches WHERE status = 'staged'").get().n ?? 0
+    if (stagedBatches > 0) reminders.push(`有 ${stagedBatches} 个导入批次仍处于待确认（staged）状态`)
+    return {
+      date: today,
+      days,
+      month,
+      month_closed: monthClosed,
+      bills,
+      recurring_due: recurringDue,
+      budget_alerts: budgetAlerts,
+      iou_due: iouDue,
+      staged_batches: stagedBatches,
+      reminders,
+    }
   }
 
   /**

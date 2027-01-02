@@ -57,6 +57,13 @@ export function buildOverviewPayload(store) {
     recurring: store.listRecurringRules(),
     // v0.4.0：看板展示最近的导入批次（供“导入账单”面板回滚）
     import_batches: store.listImportBatches({ limit: 5 }),
+    // v0.5.0：应收应付台账、信用卡账期、已结账月份与每日提醒摘要（全部只读）
+    ious: store.listIous({ status: 'open', limit: 20 }),
+    statements: store.listAccounts()
+      .filter((a) => a.type === 'credit' && a.billing_day !== undefined && a.due_day !== undefined)
+      .map((a) => store.creditStatement({ account: a.name })),
+    closed_months: store.listClosedMonths({ limit: 12 }),
+    digest: store.digest({ days: 7 }),
   }
 }
 
@@ -131,12 +138,16 @@ export function createImportPreviewHandler(store) {
       if (typeof rawName === 'string' && rawName.length > 0) {
         try { fileName = decodeURIComponent(rawName) } catch { fileName = rawName }
       }
-      // URL 查询参数可带 source=generic 与 column_map（看板上传暂不支持通用映射，保留扩展）。
+      // URL 查询参数可带 source=generic（看板暂不支持通用 CSV 列映射 UI，需要时用对话里的 cashbook_import 工具）。
       const url = new URL(req.url ?? '/', 'http://localhost')
       const source = url.searchParams.get('source') || 'auto'
       const lower = fileName.toLowerCase()
       if (lower.endsWith('.xls')) {
         sendJson(res, 400, { error: '暂不支持老式 .xls 格式，请在 Excel/WPS 里另存为 .xlsx 或 CSV 后再上传' })
+        return
+      }
+      if (!lower.endsWith('.csv') && !lower.endsWith('.xlsx')) {
+        sendJson(res, 400, { error: '仅支持上传 .csv 或 .xlsx 账单文件' })
         return
       }
       const parsed = parseBillBuffer(body, { fileName, source })
@@ -183,6 +194,11 @@ export function createImportCommitHandler(store) {
         accountMap: typeof payload.accountMap === 'object' && payload.accountMap !== null ? payload.accountMap : {},
         defaultAccount: typeof payload.defaultAccount === 'string' ? payload.defaultAccount : undefined,
         includePossibleDuplicates: payload.includePossibleDuplicates === true,
+        links: Array.isArray(payload.links)
+          ? payload.links
+            .filter((l) => l && Number.isInteger(l.rowNo) && typeof l.txId === 'string')
+            .map((l) => ({ rowNo: l.rowNo, txId: l.txId }))
+          : [],
       })
       sendJson(res, 200, result)
     } catch (err) {

@@ -254,6 +254,7 @@ const SOURCE_LABELS = {
   reconcile: '余额校准',
   recurring: '定期规则',
   import: '账单导入',
+  iou: '应收应付',
 }
 
 const SOURCE_LABELS_EN = {
@@ -261,6 +262,7 @@ const SOURCE_LABELS_EN = {
   reconcile: 'balance adjustment',
   recurring: 'recurring rule',
   import: 'bill import',
+  iou: 'receivable/payable',
 }
 
 // ---------- 审批门禁纯函数（由 index.js 在 tools/pre-execute 中调用） ----------
@@ -277,7 +279,9 @@ const SOURCE_LABELS_EN = {
  */
 export function needsApproval(toolName, args = {}) {
   if (toolName === 'cashbook_record' || toolName === 'cashbook_manage_account') return true
-  if (toolName === 'cashbook_budget') return args?.action === 'set'
+  // 与 cashbook_recurring / cashbook_category / cashbook_import 保持一致：只有明确传 list 才免审批。
+  // 用 !== 'list' 而不是 === 'set'：万一模型漏传 action，宁可多问一次也不能静默写入预算。
+  if (toolName === 'cashbook_budget') return args?.action !== 'list'
   if (toolName === 'cashbook_edit_record') return true
   if (toolName === 'cashbook_reconcile') return true
   // 定期规则：只有 list 是只读；add / update / delete / sync（会真实生成交易）都必须审批。
@@ -293,6 +297,10 @@ export function needsApproval(toolName, args = {}) {
     if (action === 'preview' || action === 'list') return false
     return true
   }
+  // 应收应付：list 只读；create / settle / void 及漏传 action 均需审批。
+  if (toolName === 'cashbook_iou') return args?.action !== 'list'
+  // 月度结账：list 只读；close / reopen 及漏传 action 均需审批。
+  if (toolName === 'cashbook_close') return args?.action !== 'list'
   return false
 }
 
@@ -359,6 +367,26 @@ export function buildApprovalPrompt(toolName, args = {}) {
     } else if (args.action === 'rollback') {
       zhText = `肥鱼钱包导入回滚：把批次 ${idShort}… 导入的交易整批作废（原因：${args.reason ?? '撤销导入批次'}，可逐笔恢复）。是否继续？`
       enText = `Cashbook import rollback: void all transactions of batch ${idShort}... Reason: ${args.reason ?? 'undo import'}`
+    }
+  } else if (toolName === 'cashbook_iou') {
+    const kindZh = args.kind === 'payable' ? '应付（我欠别人）' : '应收（别人欠我）'
+    if (args.action === 'create') {
+      zhText = `肥鱼钱包登记${kindZh}：${args.title ?? '?'}${args.counterparty ? `（对方 ${args.counterparty}）` : ''}，金额 ¥${args.amount ?? '?'}${args.account ? `，资金账户「${args.account}」` : '（仅登记台账，不产生资金交易）'}。是否继续？`
+      enText = `Cashbook create ${args.kind ?? 'receivable'}: ${args.title ?? '?'} CNY ${args.amount ?? '?'}. Proceed?`
+    } else if (args.action === 'settle') {
+      zhText = `肥鱼钱包核销应收应付 ${String(args.id ?? '?').slice(0, 8)}…：本次核销 ¥${args.amount ?? '?'}${args.account ? `，资金账户「${args.account}」` : ''}。是否继续？`
+      enText = `Cashbook settle receivable/payable ${String(args.id ?? '?').slice(0, 8)}... CNY ${args.amount ?? '?'}. Proceed?`
+    } else {
+      zhText = `肥鱼钱包作废应收应付 ${String(args.id ?? '?').slice(0, 8)}…：原因「${args.reason ?? '未填写'}」，同时作废创建时的资金交易。是否继续？`
+      enText = `Cashbook void receivable/payable ${String(args.id ?? '?').slice(0, 8)}... Reason: ${args.reason ?? 'n/a'}. Proceed?`
+    }
+  } else if (toolName === 'cashbook_close') {
+    if (args.action === 'reopen') {
+      zhText = `肥鱼钱包重新打开已结账月份「${args.month ?? '?'}」：原因「${args.reason ?? '未填写'}」。解锁后该月可再次修改，是否继续？`
+      enText = `Cashbook reopen closed month ${args.month ?? '?'}. Reason: ${args.reason ?? 'n/a'}. Proceed?`
+    } else {
+      zhText = `肥鱼钱包月度结账：锁定月份「${args.month ?? '?'}」${args.note ? `（备注：${args.note}）` : ''}。结账后该月不能再记账/改账/导入，是否继续？`
+      enText = `Cashbook close month ${args.month ?? '?'}. After closing, writes to that month are blocked. Proceed?`
     }
   }
 
@@ -1058,7 +1086,7 @@ export function buildCashbookTools(store) {
     description: [
       '肥鱼钱包：管理记账分类与分类别名。',
       'action="list"（只读，免审批）：列出全部分类及其别名。',
-      'action="add"（写操作，需用户审批）：新增自定义分类（可同时带别名列表）。',
+      'action="add"（写操作，需用户审批）：新增自定义分类（可同时带别名列表）。若同名同类型分类已存在，会保留原有别名并追加新别名（不会覆盖内置别名）。',
       'action="alias"（写操作，需用户审批）：给已有分类追加一个别名，例如给“餐饮”加别名“食堂”，之后记账写“食堂”会自动归入“餐饮”。',
     ].join('\n'),
     parameters: {
@@ -1309,11 +1337,39 @@ export function buildCashbookTools(store) {
         category: { type: 'string', required: true },
       }),
     },
+    // 待确认匹配（对账工作流）：疑似重复行及其候选已有交易（脱敏）
+    candidate_matches: {
+      type: 'array',
+      required: true,
+      items: obj({
+        row_no: { type: 'integer', required: true },
+        occurred_on: { type: 'string', required: true },
+        kind: { type: 'string', enum: ['expense', 'income'], required: true },
+        amount_yuan: { type: 'string', required: true },
+        merchant: { type: 'string', required: true },
+        candidates: {
+          type: 'array',
+          required: true,
+          items: obj({
+            transaction_id: { type: 'string', required: true },
+            occurred_on: { type: 'string', required: true },
+            kind: { type: 'string', enum: ['expense', 'income'], required: true },
+            amount_cents: { type: 'integer', required: true },
+            amount_yuan: { type: 'string', required: true },
+            merchant: { type: 'string', required: true },
+            score: { type: 'number', required: true },
+            day_diff: { type: 'integer', required: true },
+            reason: { type: 'string', required: true },
+          }),
+        },
+      }),
+    },
   })
 
   const importCommitSpec = obj({
     batch_id: { type: 'string', required: true },
     imported_count: { type: 'integer', required: true },
+    linked_count: { type: 'integer', required: true },
     total_valid_rows: { type: 'integer', required: true },
     source: { type: 'string', required: true },
     file_name: { type: 'string', required: true },
@@ -1335,6 +1391,7 @@ export function buildCashbookTools(store) {
     total_rows: { type: 'integer', required: true },
     skipped_count: { type: 'integer', required: true },
     imported_count: { type: 'integer', required: true },
+    linked_count: { type: 'integer', required: true },
     date_min: { type: 'string', required: true },
     date_max: { type: 'string', required: true },
     income_cents: { type: 'integer', required: true },
@@ -1376,6 +1433,14 @@ export function buildCashbookTools(store) {
       account_map: { type: 'object', additionalProperties: true, description: '仅 commit：支付方式→账户名映射（键=账单支付方式原文，值=账本账户名），如 {"零钱":"微信零钱","招商银行(1234)":"招行储蓄卡"}' },
       default_account: optStr('仅 commit：未映射支付方式的兜底账户名'),
       include_possible_duplicates: optBool('仅 commit：是否导入“疑似重复”记录，默认 false（跳过）'),
+      link_matches: {
+        type: 'array',
+        description: '仅 commit：把指定暂存行链接到已有交易（不新建交易，只给已有交易补上外部单号），用于对账匹配。每项 { row_no: 暂存行号, transaction_id: 已有交易 id }，可从 preview 返回的 candidate_matches 获取',
+        items: obj({
+          row_no: { type: 'integer', required: true },
+          transaction_id: { type: 'string', required: true },
+        }),
+      },
       batch_id: optStr('commit / rollback：批次 id（preview 返回的 batch_id）'),
       reason: optStr('仅 rollback：回滚原因（默认“撤销导入批次”）'),
       limit: optInt('仅 list：返回最近多少条批次，1~20，默认 10'),
@@ -1408,13 +1473,21 @@ export function buildCashbookTools(store) {
             lines.push(`初步分类：${p.categories.slice(0, 10).map((c) => `${c.category} ${c.count} 笔`).join('、')}${p.categories.length > 10 ? ' 等' : ''}`)
           }
           for (const s of p.skipped_summary) lines.push(`跳过：${s.label} ${s.count} 笔`)
+          if (p.candidate_matches && p.candidate_matches.length > 0) {
+            lines.push('待确认匹配（疑似与已有记录重复，默认跳过；可用 link_matches 链接到已有交易，或 include_possible_duplicates=true 作为新交易导入）：')
+            for (const m of p.candidate_matches.slice(0, 10)) {
+              const cand = m.candidates[0]
+              lines.push(`- 第 ${m.row_no} 行 ${m.occurred_on} ${m.kind === 'income' ? '收入' : '支出'} ¥${m.amount_yuan} ${m.merchant} ↔ 已有交易 ${cand ? `${cand.transaction_id.slice(0, 8)}…（${cand.occurred_on} ¥${cand.amount_yuan} ${cand.merchant}，${cand.reason}）` : '无'}`)
+            }
+          }
           lines.push(`下一步：与用户确认账户映射后调用 action="commit"（batch_id="${p.batch_id}"）入账，需要用户审批。`)
           return [{ type: 'text', text: lines.join('\n') }]
         }
         if (value.committed) {
+          const linkedPart = value.committed.linked_count > 0 ? `，并链接到已有交易 ${value.committed.linked_count} 笔` : ''
           return [{
             type: 'text',
-            text: `已导入 ${value.committed.imported_count} 笔交易（批次 ${value.committed.batch_id.slice(0, 8)}…，来源 ${value.committed.source}）。如需撤销，可调用 action="rollback"（batch_id="${value.committed.batch_id}"）整批作废。`,
+            text: `已导入 ${value.committed.imported_count} 笔交易${linkedPart}（批次 ${value.committed.batch_id.slice(0, 8)}…，来源 ${value.committed.source}）。如需撤销，可调用 action="rollback"（batch_id="${value.committed.batch_id}"）整批作废。`,
           }]
         }
         if (value.rolled_back) {
@@ -1455,6 +1528,9 @@ export function buildCashbookTools(store) {
           accountMap: args.account_map,
           defaultAccount: args.default_account,
           includePossibleDuplicates: args.include_possible_duplicates === true,
+          links: Array.isArray(args.link_matches)
+            ? args.link_matches.map((m) => ({ rowNo: m.row_no, txId: m.transaction_id }))
+            : [],
         }))
         return { action: 'commit', batch_id: res.batch_id, committed: res, batches: [] }
       }
@@ -1466,6 +1542,11 @@ export function buildCashbookTools(store) {
         throw new ToolArgsError([`file_path 必须是绝对路径，收到 "${args.file_path}"。请向用户确认文件位置后传入完整绝对路径。`])
       }
       const target = resolve(args.file_path)
+      // 只允许账单导出格式，避免把任意本地文件交给解析器（解析错误消息也可能把文件片段带回模型上下文）。
+      const lowerTarget = target.toLowerCase()
+      if (!lowerTarget.endsWith('.csv') && !lowerTarget.endsWith('.xlsx')) {
+        throw new ToolArgsError([`仅支持导入 .csv 或 .xlsx 账单文件，收到 "${basename(target)}"。老式 .xls 请先另存为 .xlsx 或 CSV。`])
+      }
       if (!existsSync(target)) throw new ToolArgsError([`找不到账单文件：${target}`])
       const stat = statSync(target)
       if (!stat.isFile()) throw new ToolArgsError([`该路径不是文件：${target}`])
@@ -1496,6 +1577,448 @@ export function buildCashbookTools(store) {
     },
   })
 
+  // ---------- v0.5.0 新增：信用卡账期 / 应收应付 / 月度结账 / 每日摘要 ----------
+
+  const statementTool = defineTool({
+    name: 'cashbook_statement',
+    description: [
+      '肥鱼钱包（只读）：按信用卡账单周期（账期）汇总某期账单。',
+      '账期定义：账单月 M 的账期 = 上月账单日的次日 ~ 本月账单日（含两端）。例如账单日 5 号，2027-02 账单覆盖 2027-01-06 ~ 2027-02-05。',
+      '返回本期消费、退款、还款、调整、本期应还金额、当前欠款与还款日；还款日 ≤ 账单日时自动顺延到次月。',
+      '与 cashbook_summary（自然月）不同，本工具按信用卡账单周期统计，适合核对信用卡账单与还款计划。',
+    ].join('\n'),
+    parameters: {
+      account: reqStr('信用卡账户名（必须是已设置账单日与还款日的 credit 账户）'),
+      statement_month: optStr('账单月（YYYY-MM，如 "2027-02"）。省略时按今天所处周期自动判断当前账单月'),
+    },
+    output: {
+      schema: obj({
+        account: { type: 'string', required: true },
+        statement_month: { type: 'string', required: true },
+        period_start: { type: 'string', required: true },
+        period_end: { type: 'string', required: true },
+        due_date: { type: 'string', required: true },
+        opening_balance_cents: { type: 'integer', required: true },
+        opening_balance_yuan: { type: 'string', required: true },
+        closing_balance_cents: { type: 'integer', required: true },
+        closing_balance_yuan: { type: 'string', required: true },
+        statement_due_cents: { type: 'integer', required: true },
+        statement_due_yuan: { type: 'string', required: true },
+        current_balance_cents: { type: 'integer', required: true },
+        current_balance_yuan: { type: 'string', required: true },
+        current_debt_cents: { type: 'integer', required: true },
+        current_debt_yuan: { type: 'string', required: true },
+        purchases_cents: { type: 'integer', required: true },
+        purchases_yuan: { type: 'string', required: true },
+        refunds_cents: { type: 'integer', required: true },
+        refunds_yuan: { type: 'string', required: true },
+        payments_cents: { type: 'integer', required: true },
+        payments_yuan: { type: 'string', required: true },
+        transfers_out_cents: { type: 'integer', required: true },
+        transfers_out_yuan: { type: 'string', required: true },
+        adjustments_cents: { type: 'integer', required: true },
+        adjustments_yuan: { type: 'string', required: true },
+        iou_net_cents: { type: 'integer', required: true },
+        iou_net_yuan: { type: 'string', required: true },
+        transaction_count: { type: 'integer', required: true },
+        categories: {
+          type: 'array',
+          required: true,
+          items: obj({
+            category: { type: 'string', required: true },
+            expense_cents: { type: 'integer', required: true },
+            expense_yuan: { type: 'string', required: true },
+            count: { type: 'integer', required: true },
+          }),
+        },
+      }),
+      render: (_args, value) => {
+        const lines = [
+          `信用卡账期：${value.account} · ${value.statement_month} 账单`,
+          `账期 ${value.period_start} ~ ${value.period_end}，还款日 ${value.due_date}`,
+          `本期消费 ¥${value.purchases_yuan}｜退款 ¥${value.refunds_yuan}｜还款 ¥${value.payments_yuan}${value.transfers_out_cents ? `｜转出 ¥${value.transfers_out_yuan}` : ''}${value.adjustments_cents ? `｜余额调整 ¥${value.adjustments_yuan}` : ''}${value.iou_net_cents ? `｜应收应付净额 ¥${value.iou_net_yuan}` : ''}`,
+          `本期应还 ¥${value.statement_due_yuan}（截至 ${value.period_end} 的欠款）；当前欠款 ¥${value.current_debt_yuan}（截至今天）`,
+        ]
+        if (value.categories.length > 0) {
+          lines.push(`本期消费分类：${value.categories.map((c) => `${c.category} ¥${c.expense_yuan}（${c.count} 笔）`).join('、')}`)
+        }
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
+    isConcurrencySafe: () => true,
+    async execute(args) {
+      return callCore(() => store.creditStatement({
+        account: args.account,
+        statementMonth: args.statement_month,
+      }))
+    },
+  })
+
+  const iouOutSpec = obj({
+    id: { type: 'string', required: true },
+    kind: { type: 'string', enum: ['receivable', 'payable'], required: true },
+    title: { type: 'string', required: true },
+    counterparty: { type: 'string', required: true },
+    amount_cents: { type: 'integer', required: true },
+    amount_yuan: { type: 'string', required: true },
+    settled_cents: { type: 'integer', required: true },
+    settled_yuan: { type: 'string', required: true },
+    remaining_cents: { type: 'integer', required: true },
+    remaining_yuan: { type: 'string', required: true },
+    status: { type: 'string', enum: ['open', 'settled', 'voided'], required: true },
+    occurred_on: { type: 'string', required: true },
+    due_on: { type: 'string', required: true },
+    note: { type: 'string', required: true },
+    created_at: { type: 'string', required: true },
+    updated_at: { type: 'string', required: true },
+  })
+
+  const iouSummarySpec = obj({
+    receivable_remaining_cents: { type: 'integer', required: true },
+    receivable_remaining_yuan: { type: 'string', required: true },
+    payable_remaining_cents: { type: 'integer', required: true },
+    payable_remaining_yuan: { type: 'string', required: true },
+  })
+
+  const iouTool = defineTool({
+    name: 'cashbook_iou',
+    description: [
+      '肥鱼钱包：应收应付台账（垫付、待报销、借入、还款）。',
+      'action="list"（只读，免审批）：查看未结清的应收/应付及合计。',
+      'action="create"（写操作，需审批）：登记一笔应收 receivable（别人欠我，如替同事垫付、待报销）或应付 payable（我欠别人，如借入）。',
+      '  - 传 account 时同时生成一笔 source=iou 的资金交易（应收→账户流出；应付→账户流入），不计入收支与预算统计，只影响账户余额；',
+      '  - 不传 account 则只登记台账（例如报销：支出已单独记过，这里只登记待收回金额）。',
+      'action="settle"（写操作，需审批）：核销（收回/归还）部分或全部金额；传 account 时生成对应资金交易（应收收回→流入；应付还款→流出）。',
+      'action="void"（写操作，需审批）：作废尚未核销的记录，并同时作废创建时的资金交易（需填 reason）。',
+    ].join('\n'),
+    parameters: {
+      action: { type: 'string', enum: ['list', 'create', 'settle', 'void'], required: true, description: 'list 查看；create 登记；settle 核销；void 作废' },
+      id: optStr('settle / void 时必填：应收应付 id（可从 action="list" 获取）'),
+      kind: optStr('create 时必填：receivable 应收（别人欠我）或 payable 应付（我欠别人）', { enum: ['receivable', 'payable'] }),
+      title: optStr('create 时必填：名称/事由，如 "垫付聚餐"、"待报销差旅"、"借入周转"'),
+      counterparty: optStr('对方名称（可选），如 "张三"、"公司"'),
+      amount: optStr('create 时必填、settle 时必填：金额（元正数字符串，如 "500.00"）'),
+      account: optStr('可选：资金账户名（create 时表示资金从/向该账户流动；settle 时表示收回/还款到/从该账户）'),
+      occurred_on: optStr('可选：发生日期 YYYY-MM-DD，默认今天（settle 时为核销日期）'),
+      due_on: optStr('仅 create：预计到期/收回日期 YYYY-MM-DD（可选，用于逾期提醒）'),
+      note: optStr('备注（可选）'),
+      reason: optStr('void 时必填：作废原因'),
+      status: optStr('仅 list：筛选状态，默认 open（未结清）；可选 settled / voided / all', { enum: ['open', 'settled', 'voided', 'all'] }),
+      limit: optInt('仅 list：返回条数 1~100，默认 50'),
+    },
+    output: {
+      schema: obj({
+        action: { type: 'string', required: true },
+        ious: { type: 'array', required: true, items: iouOutSpec },
+        summary: iouSummarySpec,
+        iou: iouOutSpec,
+        settlement: obj({
+          id: { type: 'string', required: true },
+          amount_cents: { type: 'integer', required: true },
+          amount_yuan: { type: 'string', required: true },
+          occurred_on: { type: 'string', required: true },
+          note: { type: 'string', required: true },
+        }),
+        transaction: txOutSpec,
+        voided_transaction: txOutSpec,
+        balances_after: { type: 'array', items: accountOutSpec },
+      }),
+      render: (_args, value) => {
+        const lines = []
+        const kindZh = (k) => (k === 'receivable' ? '应收' : '应付')
+        if (value.action === 'create') {
+          lines.push(`已登记${kindZh(value.iou.kind)}「${value.iou.title}」¥${value.iou.amount_yuan}（剩余 ¥${value.iou.remaining_yuan}）。`)
+        } else if (value.action === 'settle') {
+          lines.push(`已核销${kindZh(value.iou.kind)}「${value.iou.title}」¥${value.settlement.amount_yuan}，剩余 ¥${value.iou.remaining_yuan}${value.iou.status === 'settled' ? '（已结清）' : ''}。`)
+        } else if (value.action === 'void') {
+          lines.push(`已作废${kindZh(value.iou.kind)}「${value.iou.title}」¥${value.iou.amount_yuan}。`)
+        }
+        if (value.balances_after && value.balances_after.length > 0) {
+          lines.push(`最新账户状态：${renderBalancesText(value.balances_after)}`)
+        }
+        if (value.summary) {
+          lines.push(`当前未结清合计：应收 ¥${value.summary.receivable_remaining_yuan}｜应付 ¥${value.summary.payable_remaining_yuan}`)
+        }
+        if (value.action === 'list') {
+          if (value.ious.length === 0) {
+            lines.push('没有符合条件的应收应付记录。')
+          } else {
+            for (const it of value.ious) {
+              lines.push(`- [${it.id}] ${kindZh(it.kind)} ${it.title}${it.counterparty ? `（${it.counterparty}）` : ''}：总额 ¥${it.amount_yuan}，已结 ¥${it.settled_yuan}，剩余 ¥${it.remaining_yuan}${it.due_on ? `，到期 ${it.due_on}` : ''}｜${it.status}`)
+            }
+          }
+        }
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
+    presentCall(args) {
+      const label = { list: '查看应收应付', create: '登记应收应付', settle: '核销应收应付', void: '作废应收应付' }[args.action] ?? '应收应付'
+      return { card: 'generic', title: `肥鱼钱包：${label}${args.title ? ` ${args.title}` : ''}` }
+    },
+    async execute(args) {
+      const refresh = async () => callCore(() => store.listIous({ status: 'open', limit: 50 }))
+      if (args.action === 'list') {
+        const res = await callCore(() => store.listIous({
+          kind: args.kind,
+          status: args.status ?? 'open',
+          limit: args.limit ?? 50,
+        }))
+        return { action: 'list', ious: res.items, summary: res.summary }
+      }
+      if (args.action === 'create') {
+        if (args.kind === undefined) throw new ToolArgsError(['action 为 "create" 时必须提供 kind（receivable 或 payable）'])
+        if (args.title === undefined) throw new ToolArgsError(['action 为 "create" 时必须提供 title（名称/事由）'])
+        if (args.amount === undefined) throw new ToolArgsError(['action 为 "create" 时必须提供 amount（元正数字符串）'])
+        const amountCents = await callCore(() => parseYuanToCents(args.amount))
+        const res = await callCore(() => store.createIou({
+          kind: args.kind,
+          title: args.title,
+          counterparty: args.counterparty,
+          amountCents,
+          occurredOn: args.occurred_on,
+          dueOn: args.due_on,
+          note: args.note,
+          account: args.account,
+        }))
+        const list = await refresh()
+        const out = { action: 'create', iou: res.iou, ious: list.items, summary: list.summary }
+        if (res.transaction) {
+          out.transaction = res.transaction
+          out.balances_after = res.balancesAfter
+        }
+        return out
+      }
+      if (args.id === undefined) {
+        throw new ToolArgsError([`action 为 "${args.action}" 时必须提供 id（可先用 action="list" 查看）`])
+      }
+      if (args.action === 'settle') {
+        if (args.amount === undefined) throw new ToolArgsError(['action 为 "settle" 时必须提供 amount（本次核销金额）'])
+        const amountCents = await callCore(() => parseYuanToCents(args.amount))
+        const res = await callCore(() => store.settleIou({
+          id: args.id,
+          amountCents,
+          account: args.account,
+          occurredOn: args.occurred_on,
+          note: args.note,
+        }))
+        const list = await refresh()
+        const out = { action: 'settle', iou: res.iou, settlement: res.settlement, ious: list.items, summary: list.summary }
+        if (res.transaction) {
+          out.transaction = res.transaction
+          out.balances_after = res.balancesAfter
+        }
+        return out
+      }
+      if (args.reason === undefined) throw new ToolArgsError(['action 为 "void" 时必须提供 reason（作废原因）'])
+      const res = await callCore(() => store.voidIou({ id: args.id, reason: args.reason }))
+      const list = await refresh()
+      const out = { action: 'void', iou: res.iou, ious: list.items, summary: list.summary }
+      if (res.voidedTransaction) {
+        out.voided_transaction = res.voidedTransaction
+        out.balances_after = res.balancesAfter
+      }
+      return out
+    },
+  })
+
+  const closedMonthSpec = obj({
+    month: { type: 'string', required: true },
+    closed_at: { type: 'string', required: true },
+    note: { type: 'string', required: true },
+    income_cents: { type: 'integer', required: true },
+    income_yuan: { type: 'string', required: true },
+    expense_cents: { type: 'integer', required: true },
+    expense_yuan: { type: 'string', required: true },
+    net_cents: { type: 'integer', required: true },
+    net_yuan: { type: 'string', required: true },
+  })
+
+  const closeTool = defineTool({
+    name: 'cashbook_close',
+    description: [
+      '肥鱼钱包：月度结账与解锁（锁定已核对月份，保证历史账目稳定）。',
+      'action="list"（只读，免审批）：查看已结账月份及结账时的收支快照。',
+      'action="close"（写操作，需审批）：结账锁定某月（默认当前月）。锁定后该月不能再记账、改账、作废、对账、导入、核销或生成定期交易。',
+      'action="reopen"（写操作，需审批）：重新打开已结账月份（必须填 reason），解锁后才能修改该月。',
+    ].join('\n'),
+    parameters: {
+      action: { type: 'string', enum: ['list', 'close', 'reopen'], required: true, description: 'list 查看；close 结账；reopen 解锁' },
+      month: optStr('close 时可选（默认当前月）、reopen 时必填：月份 YYYY-MM'),
+      note: optStr('仅 close：结账备注（可选）'),
+      reason: optStr('reopen 时必填：重新打开原因'),
+      limit: optInt('仅 list：返回最近多少个月份，1~120，默认 24'),
+    },
+    output: {
+      schema: obj({
+        action: { type: 'string', required: true },
+        months: { type: 'array', required: true, items: closedMonthSpec },
+        closed: obj({
+          month: { type: 'string', required: true },
+          closed_at: { type: 'string', required: true },
+          note: { type: 'string', required: true },
+        }),
+        reopened: { type: 'boolean' },
+        month: { type: 'string' },
+        previous_closed_at: { type: 'string' },
+        reason: { type: 'string' },
+      }),
+      render: (_args, value) => {
+        const lines = []
+        if (value.action === 'close' && value.closed) {
+          lines.push(`已结账锁定 ${value.closed.month}（结账时间 ${value.closed.closed_at}${value.closed.note ? `，备注：${value.closed.note}` : ''}）。该月现在不能再写入或修改。`)
+        } else if (value.action === 'reopen' && value.month) {
+          lines.push(`已重新打开月份 ${value.month}（原结账时间 ${value.previous_closed_at ?? ''}，原因：${value.reason ?? ''}）。该月现在可以修改。`)
+        }
+        if (value.months.length === 0) {
+          lines.push('目前还没有已结账月份。可用 action="close"（month 省略即当前月）执行月度结账。')
+        } else {
+          lines.push(`已结账月份（最近 ${value.months.length} 个）：`)
+          for (const m of value.months) {
+            lines.push(`- ${m.month}：结账于 ${m.closed_at}｜收入 ¥${m.income_yuan}，支出 ¥${m.expense_yuan}，净结余 ¥${m.net_yuan}${m.note ? `｜备注：${m.note}` : ''}`)
+          }
+        }
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
+    presentCall(args) {
+      const label = { list: '查看已结账月份', close: '月度结账', reopen: '解锁月份' }[args.action] ?? '月度结账'
+      return { card: 'generic', title: `肥鱼钱包：${label}${args.month ? ` ${args.month}` : ''}` }
+    },
+    async execute(args) {
+      const months = async () => callCore(() => store.listClosedMonths({ limit: args.limit ?? 24 }))
+      if (args.action === 'list') {
+        return { action: 'list', months: await months() }
+      }
+      if (args.action === 'close') {
+        const month = args.month ?? localTodayIso().slice(0, 7)
+        const res = await callCore(() => store.closeMonth({ month, note: args.note }))
+        return {
+          action: 'close',
+          months: await months(),
+          closed: { month: res.month, closed_at: res.closed_at, note: res.note },
+        }
+      }
+      if (args.month === undefined) throw new ToolArgsError(['action 为 "reopen" 时必须提供 month（要解锁的月份 YYYY-MM）'])
+      if (args.reason === undefined) throw new ToolArgsError(['action 为 "reopen" 时必须提供 reason（重新打开原因）'])
+      const res = await callCore(() => store.reopenMonth({ month: args.month, reason: args.reason }))
+      return {
+        action: 'reopen',
+        months: await months(),
+        reopened: true,
+        month: res.month,
+        previous_closed_at: res.previous_closed_at,
+        reason: res.reason,
+      }
+    },
+  })
+
+  const digestTool = defineTool({
+    name: 'cashbook_digest',
+    description: [
+      '肥鱼钱包（只读）：每日/每周提醒摘要。一次返回：未来 N 天信用卡账单日与还款日、即将到期的定期规则、预算预警（≥80% 或超支）、临期/逾期应收应付、月末结账提醒、待确认导入批次。',
+      '适合接入 DSH 定时任务/自动化：每天或每周调用一次，把 reminders 与明细整理给用户；没有需要提醒的事项时 reminders 为空数组。',
+    ].join('\n'),
+    parameters: {
+      days: optInt('向后看多少天，1~30 的整数，默认 7'),
+    },
+    output: {
+      schema: obj({
+        date: { type: 'string', required: true },
+        days: { type: 'integer', required: true },
+        month: { type: 'string', required: true },
+        month_closed: { type: 'boolean', required: true },
+        bills: {
+          type: 'array',
+          required: true,
+          items: obj({
+            account: { type: 'string', required: true },
+            date: { type: 'string', required: true },
+            days_left: { type: 'integer', required: true },
+            event_type: { type: 'string', enum: ['billing', 'due'], required: true },
+            label: { type: 'string', required: true },
+            debt_cents: { type: 'integer', required: true },
+            debt_yuan: { type: 'string', required: true },
+          }),
+        },
+        recurring_due: {
+          type: 'array',
+          required: true,
+          items: obj({
+            rule_id: { type: 'string', required: true },
+            title: { type: 'string', required: true },
+            kind: { type: 'string', enum: ['expense', 'income', 'transfer'], required: true },
+            amount_cents: { type: 'integer', required: true },
+            amount_yuan: { type: 'string', required: true },
+            date: { type: 'string', required: true },
+            day_of_month: { type: 'integer', required: true },
+            generated: { type: 'boolean', required: true },
+          }),
+        },
+        budget_alerts: {
+          type: 'array',
+          required: true,
+          items: obj({
+            category: { type: 'string', required: true },
+            budget_cents: { type: 'integer', required: true },
+            budget_yuan: { type: 'string', required: true },
+            spent_cents: { type: 'integer', required: true },
+            spent_yuan: { type: 'string', required: true },
+            used_percent: { type: 'number', required: true },
+            over_budget: { type: 'boolean', required: true },
+          }),
+        },
+        iou_due: {
+          type: 'array',
+          required: true,
+          items: obj({
+            id: { type: 'string', required: true },
+            kind: { type: 'string', enum: ['receivable', 'payable'], required: true },
+            title: { type: 'string', required: true },
+            counterparty: { type: 'string', required: true },
+            remaining_cents: { type: 'integer', required: true },
+            remaining_yuan: { type: 'string', required: true },
+            due_on: { type: 'string', required: true },
+            overdue: { type: 'boolean', required: true },
+          }),
+        },
+        staged_batches: { type: 'integer', required: true },
+        reminders: { type: 'array', required: true, items: { type: 'string' } },
+      }),
+      render: (_args, value) => {
+        const lines = [`肥鱼钱包提醒摘要（${value.date}，向后 ${value.days} 天，${value.month}${value.month_closed ? ' 已结账' : ' 未结账'}）：`]
+        if (value.reminders.length === 0 && value.bills.length === 0 && value.recurring_due.length === 0 && value.budget_alerts.length === 0 && value.iou_due.length === 0) {
+          lines.push('今天没有需要特别提醒的事项。')
+          return [{ type: 'text', text: lines.join('\n') }]
+        }
+        if (value.reminders.length > 0) {
+          lines.push('重点提醒：')
+          for (const r of value.reminders) lines.push(`- ${r}`)
+        }
+        if (value.bills.length > 0) {
+          lines.push('信用卡账单/还款日：')
+          for (const e of value.bills) lines.push(`- ${e.date}（${e.days_left === 0 ? '今天' : `${e.days_left} 天后`}）${e.account} · ${e.label}：当前欠款 ¥${e.debt_yuan}`)
+        }
+        if (value.recurring_due.length > 0) {
+          lines.push('定期规则（未来窗口内）：')
+          for (const r of value.recurring_due) lines.push(`- ${r.date} ${r.title} ¥${r.amount_yuan}（${r.generated ? '本月已生成' : '尚未生成'}）`)
+        }
+        if (value.budget_alerts.length > 0) {
+          lines.push('预算预警：')
+          for (const b of value.budget_alerts) lines.push(`- ${b.category === '*' ? '全部支出总预算' : b.category}：已用 ¥${b.spent_yuan} / ¥${b.budget_yuan}（${b.used_percent}%${b.over_budget ? '，已超支' : ''}）`)
+        }
+        if (value.iou_due.length > 0) {
+          lines.push('临期/逾期应收应付：')
+          for (const i of value.iou_due) lines.push(`- ${i.kind === 'receivable' ? '应收' : '应付'} ${i.title}${i.counterparty ? `（${i.counterparty}）` : ''}：剩余 ¥${i.remaining_yuan}，到期 ${i.due_on}${i.overdue ? '【已逾期】' : ''}`)
+        }
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
+    isConcurrencySafe: () => true,
+    async execute(args) {
+      return callCore(() => store.digest({ days: args.days ?? 7 }))
+    },
+  })
+
   return [
     accountsTool,
     manageAccountTool,
@@ -1511,6 +2034,10 @@ export function buildCashbookTools(store) {
     queryTool,
     exportTool,
     importTool,
+    statementTool,
+    iouTool,
+    closeTool,
+    digestTool,
   ]
 }
 
@@ -1530,4 +2057,8 @@ export const CASHBOOK_TOOL_NAMES = [
   'cashbook_query',
   'cashbook_export',
   'cashbook_import',
+  'cashbook_statement',
+  'cashbook_iou',
+  'cashbook_close',
+  'cashbook_digest',
 ]

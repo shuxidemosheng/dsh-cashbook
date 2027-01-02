@@ -559,3 +559,276 @@ test('条件查询与导出：组合筛选、totals 不受 limit 截断、关键
     store.close()
   }
 })
+
+test('回归：分类归并按 kind 区分、addCategory 不覆盖原有别名、跨类型同名报错', () => {
+  const store = makeStore()
+  try {
+    // 支出传“红包”应归并到支出分类“人情”（别名），不能命中收入分类“红包”
+    assert.equal(store.normalizeCategory('expense', '红包'), '人情')
+    // 收入传“红包”精确命中收入分类
+    assert.equal(store.normalizeCategory('income', '红包'), '红包')
+    const rec = store.recordTransaction({
+      kind: 'expense', amountCents: 1000, account: '微信零钱', category: '红包', idempotencyKey: 'cat-kind-1',
+    })
+    assert.equal(rec.transaction.category, '人情')
+
+    // addCategory 对已存在且同类型的分类：合并追加别名，保留原有内置别名
+    const before = store.listCategories().find((c) => c.name === '餐饮').aliases
+    const added = store.addCategory({ name: '餐饮', kind: 'expense', aliases: ['食堂'] })
+    assert.ok(added.aliases.includes('食堂'))
+    for (const old of before) assert.ok(added.aliases.includes(old), `原有别名“${old}”不能丢失`)
+    assert.equal(store.normalizeCategory('expense', '食堂'), '餐饮')
+    assert.equal(store.normalizeCategory('expense', '外卖'), '餐饮')
+
+    // 同名但 kind 不一致：明确报错，不能静默改坏已有分类
+    assert.throws(
+      () => store.addCategory({ name: '餐饮', kind: 'income', aliases: ['午餐'] }),
+      (e) => e instanceof CashbookError && e.code === 'CATEGORY_KIND_CONFLICT',
+    )
+  } finally {
+    store.close()
+  }
+})
+
+test('回归：updateAccount 不允许给非信用账户写信用字段', () => {
+  const store = makeStore()
+  try {
+    assert.throws(
+      () => store.updateAccount({ name: '微信零钱', billingDay: 5 }),
+      (e) => e instanceof CashbookError && e.code === 'INVALID_PARAM',
+    )
+    assert.throws(
+      () => store.updateAccount({ name: '招行储蓄卡', creditLimitCents: 100000 }),
+      (e) => e instanceof CashbookError && e.code === 'INVALID_PARAM',
+    )
+    // 信用账户仍可正常更新
+    const cc = store.updateAccount({ name: '招行信用卡', dueDay: 25 })
+    assert.equal(cc.due_day, 25)
+  } finally {
+    store.close()
+  }
+})
+
+test('回归：reconcileAccount 同幂等键重试返回原调整、不撞唯一索引；被其他交易占用时报业务错误', () => {
+  const store = makeStore()
+  try {
+    store.recordTransaction({ kind: 'expense', amountCents: 3258, account: '微信零钱', category: '餐饮', idempotencyKey: 'rc-base' })
+    const first = store.reconcileAccount({ account: '微信零钱', actualBalanceCents: 50000, idempotencyKey: 'rc-key' })
+    assert.equal(first.changed, true)
+    assert.equal(first.delta_cents, 3258)
+    const countAfterFirst = store.recent({ limit: 50 }).count
+
+    // 首次对账后又发生新交易，再用同一个幂等键重试：必须幂等返回原调整，不能再写一笔或抛 SQLite 错误
+    store.recordTransaction({ kind: 'expense', amountCents: 1000, account: '微信零钱', category: '餐饮', idempotencyKey: 'rc-new' })
+    const retry = store.reconcileAccount({ account: '微信零钱', actualBalanceCents: 50000, idempotencyKey: 'rc-key' })
+    assert.equal(retry.changed, true)
+    assert.equal(retry.duplicated, true)
+    assert.equal(retry.transaction.id, first.transaction.id)
+    assert.equal(retry.delta_cents, 3258)
+    assert.equal(store.recent({ limit: 50 }).count, countAfterFirst + 1, '重试不应新增交易')
+    assert.equal(balanceOf(store, '微信零钱'), 50000 - 1000)
+
+    // 幂等键被非对账交易占用：抛出可识别的业务错误
+    assert.throws(
+      () => store.reconcileAccount({ account: '微信零钱', actualBalanceCents: 100, idempotencyKey: 'rc-base' }),
+      (e) => e instanceof CashbookError && e.code === 'IDEMPOTENCY_CONFLICT',
+    )
+  } finally {
+    store.close()
+  }
+})
+
+test('v0.5.0 信用卡账期：按账单周期汇总、还款日顺延、非信用账户与缺账单日拒绝', () => {
+  const store = makeStore()
+  try {
+    // 2026-12-20 消费 100 元、12-25 退款 10 元、2027-01-03 还款 50 元 → 都属于 2027-01 账单
+    store.recordTransaction({ kind: 'expense', amountCents: 10000, account: '招行信用卡', category: '购物', idempotencyKey: 'st-1', occurredOn: '2026-12-20' })
+    store.recordTransaction({ kind: 'income', amountCents: 1000, account: '招行信用卡', category: '其他收入', idempotencyKey: 'st-2', occurredOn: '2026-12-25' })
+    store.recordTransaction({ kind: 'transfer', amountCents: 5000, fromAccount: '招行储蓄卡', toAccount: '招行信用卡', idempotencyKey: 'st-3', occurredOn: '2027-01-03' })
+    // 2027-01-10 消费 200 元 → 属于 2027-02 账单
+    store.recordTransaction({ kind: 'expense', amountCents: 20000, account: '招行信用卡', category: '餐饮', idempotencyKey: 'st-4', occurredOn: '2027-01-10' })
+
+    const jan = store.creditStatement({ account: '招行信用卡', statementMonth: '2027-01' })
+    assert.equal(jan.period_start, '2026-12-06')
+    assert.equal(jan.period_end, '2027-01-05')
+    assert.equal(jan.due_date, '2027-01-23')
+    assert.equal(jan.purchases_cents, 10000)
+    assert.equal(jan.refunds_cents, 1000)
+    assert.equal(jan.payments_cents, 5000)
+    assert.equal(jan.closing_balance_cents, -4000, '欠款 40 元（100 - 10 - 50）')
+    assert.equal(jan.statement_due_cents, 4000)
+    assert.equal(jan.statement_due_yuan, '40.00')
+
+    const feb = store.creditStatement({ account: '招行信用卡', statementMonth: '2027-02' })
+    assert.equal(feb.period_start, '2027-01-06')
+    assert.equal(feb.period_end, '2027-02-05')
+    assert.equal(feb.due_date, '2027-02-23')
+    assert.equal(feb.opening_balance_cents, -4000)
+    assert.equal(feb.purchases_cents, 20000)
+    assert.equal(feb.closing_balance_cents, -24000)
+    assert.equal(feb.statement_due_cents, 24000)
+
+    // 还款日 ≤ 账单日：还款日顺延到次月
+    store.createAccount({ name: '还款日后置卡', type: 'credit', creditLimitCents: 500000, billingDay: 25, dueDay: 10 })
+    const shifted = store.creditStatement({ account: '还款日后置卡', statementMonth: '2027-02' })
+    assert.equal(shifted.period_start, '2027-01-26')
+    assert.equal(shifted.period_end, '2027-02-25')
+    assert.equal(shifted.due_date, '2027-03-10')
+
+    assert.throws(() => store.creditStatement({ account: '微信零钱' }), (e) => e.code === 'INVALID_ACCOUNT_TYPE')
+    store.createAccount({ name: '无账单日卡', type: 'credit' })
+    assert.throws(() => store.creditStatement({ account: '无账单日卡' }), (e) => e.code === 'CREDIT_DAYS_MISSING')
+    assert.throws(() => store.creditStatement({ account: '招行信用卡', statementMonth: '2027-13' }), (e) => e.code === 'INVALID_MONTH')
+  } finally {
+    store.close()
+  }
+})
+
+test('v0.5.0 应收应付：登记/核销/作废、资金交易 source=iou 不计收支、超核销与重复作废拒绝', () => {
+  const store = makeStore()
+  try {
+    // 应收：替同事垫付 500 元，从微信零钱流出
+    const rec = store.createIou({
+      kind: 'receivable', title: '垫付聚餐', counterparty: '张三', amountCents: 50000,
+      account: '微信零钱', occurredOn: '2027-01-02',
+    })
+    assert.equal(rec.iou.remaining_cents, 50000)
+    assert.equal(rec.iou.status, 'open')
+    assert.equal(rec.transaction.source, 'iou')
+    assert.equal(rec.transaction.kind, 'expense')
+    assert.equal(balanceOf(store, '微信零钱'), 0)
+    assert.equal(store.summary({ month: '2027-01' }).expense_cents, 0, '应收垫付不能计入支出统计')
+
+    // 部分核销 300 元：钱回到微信零钱，不计收入
+    const s1 = store.settleIou({ id: rec.iou.id, amountCents: 30000, account: '微信零钱', occurredOn: '2027-01-02' })
+    assert.equal(s1.iou.remaining_cents, 20000)
+    assert.equal(s1.iou.status, 'open')
+    assert.equal(balanceOf(store, '微信零钱'), 30000)
+    assert.equal(store.summary({ month: '2027-01' }).income_cents, 0, '收回垫付不能计入收入统计')
+
+    // 超额核销被拒绝；剩余 200 元核销后结清
+    assert.throws(() => store.settleIou({ id: rec.iou.id, amountCents: 20001 }), (e) => e.code === 'IOU_OVER_SETTLE')
+    const s2 = store.settleIou({ id: rec.iou.id, amountCents: 20000, account: '微信零钱', occurredOn: '2027-01-02' })
+    assert.equal(s2.iou.status, 'settled')
+    assert.equal(balanceOf(store, '微信零钱'), 50000)
+    assert.throws(() => store.settleIou({ id: rec.iou.id, amountCents: 1 }), (e) => e.code === 'IOU_SETTLED')
+    // 已有核销记录不能作废
+    assert.throws(() => store.voidIou({ id: rec.iou.id, reason: 'x' }), (e) => e.code === 'IOU_HAS_SETTLEMENTS')
+
+    // 应付：借入 100 元入微信零钱，还款后余额还原；均不计收支
+    const pay = store.createIou({ kind: 'payable', title: '借入周转', counterparty: '李四', amountCents: 10000, account: '微信零钱', occurredOn: '2027-01-02' })
+    assert.equal(pay.transaction.kind, 'income')
+    assert.equal(balanceOf(store, '微信零钱'), 60000)
+    store.settleIou({ id: pay.iou.id, amountCents: 10000, account: '微信零钱', occurredOn: '2027-01-02' })
+    assert.equal(balanceOf(store, '微信零钱'), 50000)
+    assert.equal(store.summary({ month: '2027-01' }).expense_cents, 0)
+    assert.equal(store.summary({ month: '2027-01' }).income_cents, 0)
+
+    // 不传 account 的报销台账：不影响余额，作废也安全
+    const reimb = store.createIou({ kind: 'receivable', title: '待报销差旅', counterparty: '公司', amountCents: 20000, occurredOn: '2027-01-02' })
+    assert.equal(reimb.transaction, undefined)
+    assert.equal(balanceOf(store, '微信零钱'), 50000)
+    const voided = store.voidIou({ id: reimb.iou.id, reason: '报销已到账，改记收入' })
+    assert.equal(voided.iou.status, 'voided')
+    assert.throws(() => store.voidIou({ id: reimb.iou.id, reason: 'x' }), (e) => e.code === 'IOU_VOIDED')
+
+    // 带资金交易的应收作废：同时作废创建交易，余额还原
+    const rec2 = store.createIou({ kind: 'receivable', title: '垫付门票', amountCents: 8000, account: '微信零钱', occurredOn: '2027-01-02' })
+    assert.equal(balanceOf(store, '微信零钱'), 42000)
+    store.voidIou({ id: rec2.iou.id, reason: '记错了' })
+    assert.equal(balanceOf(store, '微信零钱'), 50000)
+
+    const list = store.listIous({ status: 'open' })
+    assert.equal(list.items.length, 0)
+    assert.equal(list.summary.receivable_remaining_cents, 0)
+    assert.equal(list.summary.payable_remaining_cents, 0)
+  } finally {
+    store.close()
+  }
+})
+
+test('v0.5.0 月度结账：锁定后拒绝记账/改账/作废，reopen 解锁；定期规则跳过已结账月份', () => {
+  const store = makeStore()
+  try {
+    const tx = store.recordTransaction({ kind: 'expense', amountCents: 1000, account: '微信零钱', category: '餐饮', idempotencyKey: 'cl-1', occurredOn: '2026-12-10' })
+    const closed = store.closeMonth({ month: '2026-12', note: '十二月对账完成' })
+    assert.equal(closed.month, '2026-12')
+    assert.equal(closed.summary.expense_cents, 1000)
+    assert.equal(store.isMonthClosed('2026-12'), true)
+    assert.equal(store.listClosedMonths()[0].expense_cents, 1000)
+
+    // 锁定后各类写操作均被拒绝
+    assert.throws(
+      () => store.recordTransaction({ kind: 'expense', amountCents: 100, account: '微信零钱', idempotencyKey: 'cl-2', occurredOn: '2026-12-11' }),
+      (e) => e.code === 'PERIOD_CLOSED',
+    )
+    assert.throws(
+      () => store.updateTransaction({ id: tx.transaction.id, patch: { amountCents: 2000 } }),
+      (e) => e.code === 'PERIOD_CLOSED',
+    )
+    assert.throws(
+      () => store.setTransactionVoid({ id: tx.transaction.id, voided: true, reason: '测试' }),
+      (e) => e.code === 'PERIOD_CLOSED',
+    )
+    // 不能把交易从已结账月份挪走，也不能把别处的交易挪进已结账月份
+    assert.throws(
+      () => store.updateTransaction({ id: tx.transaction.id, patch: { occurredOn: '2027-01-05' } }),
+      (e) => e.code === 'PERIOD_CLOSED',
+    )
+    // 重复结账与未来月份结账被拒绝
+    assert.throws(() => store.closeMonth({ month: '2026-12' }), (e) => e.code === 'PERIOD_ALREADY_CLOSED')
+    assert.throws(() => store.closeMonth({ month: '2099-01' }), (e) => e.code === 'INVALID_MONTH')
+
+    // 定期规则：2026-12 已结账 → 跳过并推进，2027-01 正常生成
+    store.addRecurringRule({ title: '房租', kind: 'expense', amountCents: 100000, dayOfMonth: 1, account: '招行储蓄卡', category: '居住', startMonth: '2026-12' })
+    const sync = store.applyDueRecurring({ todayIso: '2027-01-15' })
+    assert.equal(sync.generated_count, 1)
+    assert.equal(sync.generated[0].occurred_on, '2027-01-01')
+    assert.ok(sync.skipped.some((s) => /2026-12/.test(s.reason) && /已结账/.test(s.reason)))
+
+    // reopen 后恢复可写
+    assert.throws(() => store.reopenMonth({ month: '2026-12' }), (e) => e.code === 'INVALID_PARAM', 'reopen 必须填原因')
+    const reopened = store.reopenMonth({ month: '2026-12', reason: '需要补记一笔' })
+    assert.equal(reopened.reopened, true)
+    assert.equal(store.isMonthClosed('2026-12'), false)
+    store.recordTransaction({ kind: 'expense', amountCents: 100, account: '微信零钱', idempotencyKey: 'cl-3', occurredOn: '2026-12-11' })
+  } finally {
+    store.close()
+  }
+})
+
+test('v0.5.0 每日摘要：账单/预算预警/临期应收应付/月末结账提醒汇总', () => {
+  const store = makeStore()
+  try {
+    store.setBudget({ category: '餐饮', amountCents: 10000 })
+    store.recordTransaction({ kind: 'expense', amountCents: 9000, account: '微信零钱', category: '餐饮', idempotencyKey: 'dg-1', occurredOn: '2027-01-02' })
+    store.createIou({
+      kind: 'receivable', title: '垫付聚餐', counterparty: '张三', amountCents: 5000,
+      occurredOn: '2027-01-02', dueOn: '2027-01-05',
+    })
+    // 2027-01-03：未来 7 天含 1/5 账单日（招行信用卡账单日 5 号）、预算 90% 预警、1/5 到期的应收
+    const d = store.digest({ todayIso: '2027-01-03', days: 7 })
+    assert.equal(d.date, '2027-01-03')
+    assert.equal(d.month, '2027-01')
+    assert.equal(d.month_closed, false)
+    assert.ok(d.bills.some((b) => b.account === '招行信用卡' && b.event_type === 'billing' && b.date === '2027-01-05'))
+    assert.ok(d.budget_alerts.some((b) => b.category === '餐饮' && b.used_percent === 90))
+    assert.ok(d.iou_due.some((i) => i.title === '垫付聚餐' && i.overdue === false))
+    assert.ok(d.reminders.some((r) => /信用卡账单日\/还款日/.test(r)))
+    assert.ok(d.reminders.some((r) => /预算已用超 80%/.test(r)))
+
+    // 2027-01-30：应收已逾期 + 本月即将结束尚未结账
+    const late = store.digest({ todayIso: '2027-01-30', days: 7 })
+    assert.ok(late.iou_due.some((i) => i.title === '垫付聚餐' && i.overdue === true))
+    assert.ok(late.reminders.some((r) => /已逾期/.test(r)))
+    assert.ok(late.reminders.some((r) => /尚未结账/.test(r)))
+
+    // 结账后不再提示本月未结账
+    store.closeMonth({ month: '2027-01' })
+    const afterClose = store.digest({ todayIso: '2027-01-30', days: 7 })
+    assert.equal(afterClose.month_closed, true)
+    assert.ok(!afterClose.reminders.some((r) => /本月即将结束/.test(r)))
+  } finally {
+    store.close()
+  }
+})

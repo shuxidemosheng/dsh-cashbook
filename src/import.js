@@ -150,13 +150,18 @@ function decodeXmlEntities(text) {
   })
 }
 
+/** zip 中央目录条目数上限：正常 xlsx 通常只有十几个条目，限制上限防止恶意构造海量条目消耗 CPU/内存。 */
+const MAX_ZIP_ENTRIES = 1024
+
 /**
- * 读取 zip 中央目录并解出每个文件的字节。
+ * 读取 zip 中央目录，但【不立即解压】：只记录每个条目的压缩方式、数据偏移与压缩长度。
+ * 这样后续只按需解压真正需要的条目（sharedStrings.xml 与第一个工作表），
+ * 避免“一个 10 MB 的 zip 里塞几十个各膨胀到 50 MB 的条目”一次性把内存撑爆（zip bomb）。
  * 只支持 stored(0) 与 deflate(8)，遇到加密条目直接拒绝（xlsx 正常不会加密，加密的是外层 zip）。
  * @param {Buffer} buf
- * @returns {Map<string, Buffer>}
+ * @returns {Map<string, { method: number, dataStart: number, compSize: number }>}
  */
-function readZipEntries(buf) {
+function readZipDirectory(buf) {
   if (buf.length < 22) {
     throw new CashbookError('IMPORT_XLSX_INVALID', '不是有效的 xlsx 文件（文件太小）')
   }
@@ -173,6 +178,9 @@ function readZipEntries(buf) {
     throw new CashbookError('IMPORT_XLSX_INVALID', '不是有效的 xlsx/zip 文件（找不到 zip 目录）。如果是 .xls 老格式，请先另存为 .xlsx 或 CSV。')
   }
   const entryCount = buf.readUInt16LE(eocd + 10)
+  if (entryCount > MAX_ZIP_ENTRIES) {
+    throw new CashbookError('IMPORT_XLSX_INVALID', `xlsx 内部条目数异常（${entryCount} 个），已拒绝解析`)
+  }
   const cdOffset = buf.readUInt32LE(eocd + 16)
   const entries = new Map()
   let p = cdOffset
@@ -189,29 +197,49 @@ function readZipEntries(buf) {
     if ((flags & 0x1) !== 0) {
       throw new CashbookError('IMPORT_XLSX_ENCRYPTED', 'xlsx 文件被加密，无法解析')
     }
+    if (method !== 0 && method !== 8) {
+      throw new CashbookError('IMPORT_XLSX_INVALID', `不支持的 zip 压缩方式 ${method}`)
+    }
     if (localOffset + 30 > buf.length || buf.readUInt32LE(localOffset) !== 0x04034b50) {
       throw new CashbookError('IMPORT_XLSX_INVALID', 'xlsx 内部结构损坏（本地文件头无效）')
     }
     const lhNameLen = buf.readUInt16LE(localOffset + 26)
     const lhExtraLen = buf.readUInt16LE(localOffset + 28)
     const dataStart = localOffset + 30 + lhNameLen + lhExtraLen
-    const raw = buf.subarray(dataStart, dataStart + compSize)
-    let data
-    if (method === 0) {
-      data = raw
-    } else if (method === 8) {
-      try {
-        data = inflateRawSync(raw, { maxOutputLength: IMPORT_LIMITS.maxDecompressedBytes })
-      } catch {
-        throw new CashbookError('IMPORT_XLSX_INVALID', 'xlsx 内部压缩数据损坏或过大，无法解压')
-      }
-    } else {
-      throw new CashbookError('IMPORT_XLSX_INVALID', `不支持的 zip 压缩方式 ${method}`)
+    if (dataStart + compSize > buf.length) {
+      throw new CashbookError('IMPORT_XLSX_INVALID', 'xlsx 内部结构损坏（条目数据越界）')
     }
-    entries.set(name, data)
+    entries.set(name, { method, dataStart, compSize })
     p += 46 + nameLen + extraLen + commentLen
   }
   return entries
+}
+
+/**
+ * 按需解压单个 zip 条目，并从共享预算 budget 中扣除解压后的字节数。
+ * 累计解压量超过 maxDecompressedBytes 时直接拒绝，防止多个条目叠加造成内存放大。
+ * @param {Buffer} buf
+ * @param {{ method: number, dataStart: number, compSize: number }} entry
+ * @param {{ remaining: number }} budget
+ * @returns {Buffer}
+ */
+function extractZipEntry(buf, entry, budget) {
+  if (budget.remaining <= 0) {
+    throw new CashbookError('IMPORT_XLSX_INVALID', 'xlsx 解压后内容超过大小上限，无法解析')
+  }
+  const raw = buf.subarray(entry.dataStart, entry.dataStart + entry.compSize)
+  let data
+  if (entry.method === 0) {
+    data = raw
+  } else {
+    try {
+      data = inflateRawSync(raw, { maxOutputLength: budget.remaining })
+    } catch {
+      throw new CashbookError('IMPORT_XLSX_INVALID', 'xlsx 内部压缩数据损坏或过大，无法解压')
+    }
+  }
+  budget.remaining -= data.length
+  return data
 }
 
 /** 读取 xl/sharedStrings.xml：共享字符串表，单元格 t="s" 时存的是这里的下标。 */
@@ -288,8 +316,14 @@ function parseSheetRows(xml, sharedStrings) {
  */
 export function readXlsxRows(buffer) {
   const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer)
-  const entries = readZipEntries(buf)
-  const sharedXml = entries.get('xl/sharedStrings.xml')
+  const entries = readZipDirectory(buf)
+  // 所有条目共享同一份累计解压预算（50 MB），且只解压真正用到的两个条目。
+  const budget = { remaining: IMPORT_LIMITS.maxDecompressedBytes }
+  const readEntry = (name) => {
+    const entry = entries.get(name)
+    return entry ? extractZipEntry(buf, entry, budget) : null
+  }
+  const sharedXml = readEntry('xl/sharedStrings.xml')
   const shared = sharedXml ? parseSharedStrings(sharedXml.toString('utf8')) : []
   const sheetNames = [...entries.keys()]
     .filter((name) => /^xl\/worksheets\/sheet\d+\.xml$/.test(name))
@@ -297,7 +331,7 @@ export function readXlsxRows(buffer) {
   if (sheetNames.length === 0) {
     throw new CashbookError('IMPORT_XLSX_INVALID', 'xlsx 文件里找不到工作表（可能不是 Excel 文件或已损坏）')
   }
-  const sheetXml = entries.get(sheetNames[0]).toString('utf8')
+  const sheetXml = readEntry(sheetNames[0]).toString('utf8')
   const rows = parseSheetRows(sheetXml, shared)
   return rows.filter((r) => r.some((c) => String(c).trim() !== ''))
 }
@@ -583,10 +617,10 @@ function parseAlipayTable(rows, headerInfo, fileSha256) {
  */
 function parseGenericTable(rows, columnMap, fileSha256) {
   if (!columnMap || typeof columnMap !== 'object' || !columnMap.date || !columnMap.amount) {
-    const firstRow = (rows[0] || []).map((c) => String(c).trim()).filter(Boolean).slice(0, 20)
+    // 安全注意：这里不回显文件首行内容。错误消息会进入模型上下文，回显文件内容可能把非账单文件的敏感信息带出去。
     throw new CashbookError(
       'IMPORT_COLUMN_MAP_REQUIRED',
-      `未识别出这是微信或支付宝账单。若要导入银行等其他 CSV，请提供 column_map（至少包含 date 和 amount 两个角色对应的列名）。文件首行内容：${firstRow.join(' | ') || '（空）'}`,
+      '未识别出这是微信或支付宝账单。若要导入银行等其他 CSV，请提供 column_map（至少包含 date 和 amount 两个角色对应的列名），并确认该文件确实是 CSV 账单。',
     )
   }
   const wanted = new Map()
@@ -743,10 +777,10 @@ export function parseBillBuffer(buffer, options = {}) {
     if (options.columnMap) {
       source = 'generic'
     } else {
-      const firstRow = (table[0] || []).map((c) => String(c).trim()).filter(Boolean).slice(0, 20)
+      // 同样不回显文件首行，避免把任意文件内容带入模型上下文。
       throw new CashbookError(
         'IMPORT_UNKNOWN_SOURCE',
-        `未能识别账单来源（既不像微信也不像支付宝账单）。若是银行等其他 CSV，请传 source="generic" 并提供 column_map（date、amount 等列名）。文件首行：${firstRow.join(' | ') || '（空）'}`,
+        '未能识别账单来源（既不像微信也不像支付宝账单）。若是银行等其他 CSV，请传 source="generic" 并提供 column_map（date、amount 等列名）。',
       )
     }
   }

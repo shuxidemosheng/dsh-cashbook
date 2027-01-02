@@ -258,15 +258,25 @@ test('导入 commit / rollback 接口：需 CSRF 头与 JSON 请求体，成功�
   }
 })
 
-test('看板概览接口包含导入批次字段', async () => {
+test('看板概览接口包含导入批次、应收应付、账期与提醒摘要字段', async () => {
   const store = new CashbookStore({ dbPath: ':memory:' })
   try {
+    store.createAccount({ name: '微信零钱', type: 'cash', initialBalanceCents: 50000 })
+    store.createAccount({ name: '招行信用卡', type: 'credit', creditLimitCents: 1000000, billingDay: 5, dueDay: 23 })
+    store.createIou({ kind: 'receivable', title: '垫付聚餐', amountCents: 10000, occurredOn: '2027-01-02' })
     const handler = createOverviewHandler(store)
     const res = mockRes()
     await handler({ method: 'GET' }, res)
     assert.equal(res.state.status, 200)
     const body = JSON.parse(res.state.body)
     assert.ok(Array.isArray(body.import_batches), '概览包含 import_batches 数组')
+    assert.equal(body.ious.items.length, 1, '概览包含未结清应收应付')
+    assert.equal(body.ious.summary.receivable_remaining_cents, 10000)
+    assert.equal(body.statements.length, 1, '概览包含信用卡账期')
+    assert.equal(body.statements[0].account, '招行信用卡')
+    assert.ok(body.statements[0].period_start && body.statements[0].period_end && body.statements[0].due_date)
+    assert.ok(Array.isArray(body.closed_months))
+    assert.ok(Array.isArray(body.digest.reminders))
   } finally {
     store.close()
   }

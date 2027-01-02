@@ -306,7 +306,8 @@ window.__ModuleLoader__.load({
       const unmappedMethods = imp.preview
         ? imp.preview.payment_methods.filter((pm) => pm.new_count > 0 && !imp.accountMap[pm.payment_method])
         : []
-      const canCommit = Boolean(imp.preview) && (unmappedMethods.length === 0 || imp.defaultAccount !== '')
+      // 没有任何可导入的新交易时也不允许提交（否则会生成一个 0 笔的已导入批次）。
+      const canCommit = Boolean(imp.preview) && imp.preview.new_count > 0 && (unmappedMethods.length === 0 || imp.defaultAccount !== '')
       const selectStyle = {
         padding: '6px 8px',
         borderRadius: '8px',
@@ -335,7 +336,7 @@ window.__ModuleLoader__.load({
               'div',
               null,
               h('h1', { style: S.h1 }, '肥鱼钱包'),
-              h('div', { style: S.muted }, data ? `账本概览 · ${data.month} · 只读视图（更新交易请直接对话记账并确认）` : '本地账本只读看板'),
+              h('div', { style: S.muted }, data ? `账本概览 · ${data.month}${(data.closed_months || []).some((m) => m.month === data.month) ? '（本月已结账）' : ''} · 只读视图（更新交易请直接对话记账并确认）` : '本地账本只读看板'),
             ),
           ),
           h('input', {
@@ -441,6 +442,14 @@ window.__ModuleLoader__.load({
                       ? h('div', { style: S.muted, marginBottom: 10 },
                           `跳过：${imp.preview.skipped_summary.map((s) => `${s.label} ${s.count}`).join('；')}`)
                       : null,
+                    Array.isArray(imp.preview.candidate_matches) && imp.preview.candidate_matches.length > 0
+                      ? h('div', { style: { ...S.card, marginBottom: 10, padding: '10px 12px' } },
+                          h('div', { style: { fontWeight: 600, marginBottom: 4 } }, `待确认匹配（${imp.preview.candidate_matches.length} 笔疑似重复，默认跳过）`),
+                          imp.preview.candidate_matches.map((m) =>
+                            h('div', { key: m.row_no, style: S.muted },
+                              `第 ${m.row_no} 行 ${m.occurred_on} ${KIND_LABEL[m.kind] || m.kind} ¥${m.amount_yuan} ${m.merchant} ↔ 已有交易 ${m.candidates[0] ? `${m.candidates[0].transaction_id.slice(0, 8)}…（${m.candidates[0].occurred_on} ¥${m.candidates[0].amount_yuan} ${m.candidates[0].merchant}，${m.candidates[0].reason}）` : '无'}`)),
+                          h('div', { style: { ...S.muted, marginTop: 4 } }, '如需关联到已有交易，请在对话中让助手用 link_matches 提交；勾选“包含疑似重复”则作为新交易导入。'))
+                      : null,
                     imp.error ? h('div', { style: { color: '#ef4444', marginBottom: 10 } }, imp.error) : null,
                     h('div', { style: { display: 'flex', gap: 10 } },
                       h('button', {
@@ -451,7 +460,9 @@ window.__ModuleLoader__.load({
                       }, imp.phase === 'committing' ? '导入中…' : '确认导入'),
                       !canCommit && imp.preview.new_count > 0
                         ? h('span', { style: { ...S.muted, alignSelf: 'center' } }, '请先为每种支付方式选择账户，或设置默认账户')
-                        : null,
+                        : (!canCommit && imp.preview.new_count === 0
+                          ? h('span', { style: { ...S.muted, alignSelf: 'center' } }, '没有可导入的新交易，可取消本次导入')
+                          : null),
                       h('button', {
                         type: 'button',
                         style: S.button,
@@ -467,6 +478,13 @@ window.__ModuleLoader__.load({
                     h('button', { type: 'button', style: S.button, onClick: () => setImp({ phase: 'idle', error: '', fileName: '', preview: null, accountMap: {}, defaultAccount: '', includePossibleDuplicates: false, result: null }) }, '关闭'))
                 : null,
             )
+          : null,
+
+        // 今日提醒摘要（来自 /overview 的 digest）
+        data && data.digest && Array.isArray(data.digest.reminders) && data.digest.reminders.length > 0
+          ? h('div', { style: { ...S.card, marginBottom: 18 } },
+              h('div', { style: { fontWeight: 600, marginBottom: 6 } }, `今日提醒（${data.digest.date}）`),
+              data.digest.reminders.map((r, i) => h('div', { key: i, style: S.muted }, `· ${r}`)))
           : null,
 
         // 三张汇总卡片
@@ -518,6 +536,52 @@ window.__ModuleLoader__.load({
                       h('div', { style: { width: `${pct}%`, height: '100%', background: barColor, borderRadius: 999 } })),
                   )
                 }),
+              ),
+            )
+          : null,
+
+        // 信用卡账期（当前账单周期）
+        data && Array.isArray(data.statements) && data.statements.length > 0
+          ? h(
+              'div',
+              null,
+              h('h2', { style: S.sectionTitle }, '信用卡账期'),
+              h(
+                'div',
+                { style: S.card },
+                data.statements.map((st) =>
+                  h('div', { key: st.account, style: S.row },
+                    h('div', null,
+                      h('div', { style: { fontWeight: 550 } }, `${st.account} · ${st.statement_month} 账单`),
+                      h('div', { style: S.muted },
+                        `账期 ${st.period_start} ~ ${st.period_end} · 还款日 ${st.due_date} · 本期消费 ¥${fmtCents(st.purchases_cents)} · 已还 ¥${fmtCents(st.payments_cents)}`)),
+                    h('div', { style: { fontWeight: 650, textAlign: 'right' } },
+                      h('div', { style: st.statement_due_cents > 0 ? { color: '#ef4444' } : {} }, `本期应还 ¥${fmtCents(st.statement_due_cents)}`),
+                      h('div', { style: S.muted }, `当前欠款 ¥${fmtCents(st.current_debt_cents)}`)))),
+              ),
+            )
+          : null,
+
+        // 应收应付（未结清）
+        data && data.ious && Array.isArray(data.ious.items) && data.ious.items.length > 0
+          ? h(
+              'div',
+              null,
+              h('h2', { style: S.sectionTitle }, '应收应付（未结清）'),
+              h(
+                'div',
+                { style: S.card },
+                h('div', { style: { ...S.muted, marginBottom: 8 } },
+                  `应收合计 ¥${fmtCents(data.ious.summary.receivable_remaining_cents)} · 应付合计 ¥${fmtCents(data.ious.summary.payable_remaining_cents)}`),
+                data.ious.items.map((it) =>
+                  h('div', { key: it.id, style: S.row },
+                    h('div', null,
+                      h('div', { style: { fontWeight: 550 } },
+                        `${it.kind === 'receivable' ? '应收' : '应付'} · ${it.title}${it.counterparty ? `（${it.counterparty}）` : ''}`),
+                      h('div', { style: S.muted },
+                        `${it.occurred_on}${it.due_on ? ` · 到期 ${it.due_on}` : ''} · 已结 ¥${fmtCents(it.settled_cents)} / ¥${fmtCents(it.amount_cents)}`)),
+                    h('div', { style: { fontWeight: 650, color: it.kind === 'receivable' ? '#22c55e' : '#ef4444' } }, `剩余 ¥${fmtCents(it.remaining_cents)}`)),
+                ),
               ),
             )
           : null,

@@ -347,6 +347,21 @@ test('解析错误处理：空文件、未知来源、缺少 column_map、.xls �
     () => parseBillBuffer(Buffer.from('x', 'utf8'), { fileName: 'old.xls' }),
     (e) => e.code === 'IMPORT_FORMAT',
   )
+  // 安全回归：解析失败的错误消息不能回显文件内容（错误会进入模型上下文）
+  assert.throws(
+    () => parseBillBuffer(Buffer.from('SECRET-COLUMN,VALUE\nsecret-row,1\n', 'utf8'), { fileName: 'a.csv', source: 'auto' }),
+    (e) => e.code === 'IMPORT_UNKNOWN_SOURCE' && !e.message.includes('SECRET') && !e.message.includes('secret-row'),
+  )
+  assert.throws(
+    () => parseBillBuffer(Buffer.from(BANK_CSV, 'utf8'), { fileName: 'bank.csv', source: 'generic' }),
+    (e) => e.code === 'IMPORT_COLUMN_MAP_REQUIRED' && !e.message.includes('记账日期'),
+  )
+  // 安全回归：zip 条目数超过上限直接拒绝（防止海量条目消耗 CPU/内存）
+  const manyEntries = Array.from({ length: 1025 }, (_, i) => [`f${i}.txt`, 'x'])
+  assert.throws(
+    () => readXlsxRows(makeZip(manyEntries)),
+    (e) => e.code === 'IMPORT_XLSX_INVALID',
+  )
 })
 
 // ---------- 2. 内核层：暂存 / 提交 / 回滚 / 去重 / 学习 ----------
@@ -586,6 +601,104 @@ test('v0.3 旧账本无损升级：补齐导入列与新表，历史数据不变
 
 // ---------- 3. 工具层：cashbook_import 全链路 ----------
 
+test('v0.5.0 对账工作流：候选匹配（日期±2/商户相似）、链接到已有交易、已结账月份整批拒绝', () => {
+  const store = makeStore()
+  try {
+    // 手工记账：2026-12-04 星巴克 32.58（与账单里的 2026-12-06 星巴克咖啡 差 2 天、商户名互相包含）
+    const manual = store.recordTransaction({
+      kind: 'expense', amountCents: 3258, account: '招行储蓄卡', category: '餐饮',
+      merchant: '星巴克', idempotencyKey: 'rec-match', occurredOn: '2026-12-04',
+    })
+    const parsed = parseBillBuffer(Buffer.from(WECHAT_CSV, 'utf8'), { fileName: 'wechat.csv', source: 'auto' })
+    const preview = store.stageImport({
+      source: parsed.source, fileName: 'wechat.csv', fileSha256: 'sha-match',
+      format: parsed.format, encoding: parsed.encoding, parsed,
+    })
+    assert.equal(preview.possible_duplicate_count, 1)
+    assert.equal(preview.new_count, 1, '收入 200 元为全新记录')
+    const match = preview.candidate_matches.find((m) => m.amount_yuan === '32.58')
+    assert.ok(match, 'preview 必须列出待确认匹配明细')
+    assert.equal(match.candidates[0].transaction_id, manual.transaction.id)
+    assert.equal(match.candidates[0].day_diff, 2)
+    assert.ok(match.candidates[0].reason.includes('商户名互相包含'))
+    assert.ok(match.merchant.includes('*'), '候选预览里的商户名保持脱敏')
+
+    // 链接到已有交易：不新建交易，只给已有交易补上外部单号
+    const res = store.commitImport({
+      batchId: preview.batch_id, defaultAccount: '微信零钱',
+      links: [{ rowNo: match.row_no, txId: manual.transaction.id }],
+    })
+    assert.equal(res.imported_count, 1)
+    assert.equal(res.linked_count, 1)
+    const linkedRow = store.db.prepare('SELECT source, external_id, import_batch_id FROM transactions WHERE id = ?').get(manual.transaction.id)
+    assert.equal(linkedRow.source, 'manual', '链接不改变原交易来源')
+    assert.equal(linkedRow.import_batch_id, null, '链接不挂到批次上，回滚批次不会误作废已有交易')
+    assert.ok(linkedRow.external_id)
+    const batch = store.listImportBatches().find((b) => b.id === preview.batch_id)
+    assert.equal(batch.linked_count, 1)
+    assert.equal(batch.income_cents, 20000)
+    assert.equal(batch.expense_cents, 0, '链接不产生新支出')
+
+    // 同文件再次导入：星巴克外部单号已在已有交易上 → duplicate_external，不再重复
+    const p2 = store.stageImport({
+      source: parsed.source, fileName: 'wechat.csv', fileSha256: 'sha-match',
+      format: parsed.format, encoding: parsed.encoding, parsed,
+    })
+    assert.equal(p2.duplicate_count, 2)
+    assert.equal(p2.new_count, 0)
+
+    // 已结账月份：导入提交整批拒绝
+    const csv = [
+      '交易时间,交易类型,交易对方,商品,收/支,金额(元),支付方式,当前状态,交易单号,商户单号,备注',
+      '2026-12-07 10:00:00,商户消费,新商户,商品,支出,"¥12.00",零钱,支付成功,4200099999999999,20001,',
+    ].join('\n')
+    const parsedClosed = parseBillBuffer(Buffer.from(csv, 'utf8'), { fileName: 'new.csv', source: 'auto' })
+    const p3 = store.stageImport({
+      source: parsedClosed.source, fileName: 'new.csv', fileSha256: 'sha-closed',
+      format: parsedClosed.format, encoding: parsedClosed.encoding, parsed: parsedClosed,
+    })
+    store.closeMonth({ month: '2026-12' })
+    assert.throws(
+      () => store.commitImport({ batchId: p3.batch_id, defaultAccount: '微信零钱' }),
+      (e) => e.code === 'PERIOD_CLOSED',
+    )
+    assert.equal(store.listImportBatches().find((b) => b.id === p3.batch_id).status, 'staged', '拒绝后批次保持 staged，未写一半')
+  } finally {
+    store.close()
+  }
+})
+
+test('回归：commitImport 按实际入账行更新批次收入/支出（包含疑似重复时口径一致）', () => {
+  const store = makeStore()
+  try {
+    // 先手工记一笔，使导入的“星巴克 32.58”成为疑似重复
+    store.recordTransaction({
+      kind: 'expense', amountCents: 3258, account: '招行储蓄卡', category: '餐饮',
+      merchant: '星巴克咖啡', idempotencyKey: 'dup-base', occurredOn: '2026-12-06',
+    })
+    const parsed = parseBillBuffer(Buffer.from(WECHAT_CSV, 'utf8'), { fileName: 'wechat.csv', source: 'auto' })
+    const preview = store.stageImport({
+      source: parsed.source, fileName: 'wechat.csv', fileSha256: 'sha-batch-stat',
+      format: parsed.format, encoding: parsed.encoding, parsed,
+    })
+    assert.equal(preview.new_count, 1)
+    assert.equal(preview.possible_duplicate_count, 1)
+    assert.equal(preview.expense_cents, 0, '预览阶段疑似重复默认不计入可导入支出')
+
+    // 显式包含疑似重复：实际入账 2 笔（支出 32.58 + 收入 200），批次统计必须反映实际入账
+    const committed = store.commitImport({
+      batchId: preview.batch_id, defaultAccount: '微信零钱', includePossibleDuplicates: true,
+    })
+    assert.equal(committed.imported_count, 2)
+    const batch = store.listImportBatches().find((b) => b.id === preview.batch_id)
+    assert.equal(batch.imported_count, 2)
+    assert.equal(batch.expense_cents, 3258)
+    assert.equal(batch.income_cents, 20000)
+  } finally {
+    store.close()
+  }
+})
+
 test('cashbook_import 工具：preview → commit → rollback → list 全链路、输出 schema 与参数校验', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'cashbook-import-tool-'))
   const csvPath = path.join(dir, 'wechat.csv')
@@ -628,6 +741,10 @@ test('cashbook_import 工具：preview → commit → rollback → list 全链�
     // 参数校验：相对路径、文件不存在、没有可导入行
     await assert.rejects(tool.execute({ action: 'preview', file_path: 'relative.csv' }, execCtx), /绝对路径/)
     await assert.rejects(tool.execute({ action: 'preview', file_path: path.join(dir, 'missing.csv') }, execCtx), /找不到账单文件/)
+    // 只允许 .csv / .xlsx，防止把任意本地文件交给解析器
+    const txtPath = path.join(dir, 'secret.txt')
+    writeFileSync(txtPath, 'top-secret-content\n', 'utf8')
+    await assert.rejects(tool.execute({ action: 'preview', file_path: txtPath }, execCtx), /仅支持导入 \.csv 或 \.xlsx/)
     const emptyPath = path.join(dir, 'closed-only.csv')
     writeFileSync(emptyPath, [
       '交易时间,交易类型,交易对方,商品,收/支,金额(元),支付方式,当前状态,交易单号,商户单号,备注',

@@ -116,6 +116,31 @@ export function apply(ctx, config = {}) {
     }
   })
 
+  // v0.5.0 自动化：插件加载时补齐到期定期规则，并每 30 分钟检查一次（幂等，不会重复入账）。
+  // 这样用户不必手动调用 sync；若某月已结账锁定，applyDueRecurring 会跳过该月并记录，不会报错中断启动。
+  const syncDueRecurring = (trigger) => {
+    try {
+      const res = store.applyDueRecurring()
+      if (res.generated_count > 0 || res.skipped.length > 0) {
+        ctx.logger?.info?.(
+          '[dsh-cashbook] 定期规则自动同步（%s）：生成 %d 笔，跳过 %d 条',
+          trigger, res.generated_count, res.skipped.length,
+        )
+      }
+    } catch (err) {
+      ctx.logger?.warn?.('[dsh-cashbook] 定期规则自动同步失败：%s', err?.message ?? String(err))
+    }
+  }
+  syncDueRecurring('启动')
+  const recurringTimer = setInterval(() => syncDueRecurring('定时'), 30 * 60 * 1000)
+  // unref：定时器不阻止 Node 进程退出（例如 CLI 单次命令跑完即可正常结束）。
+  if (typeof recurringTimer.unref === 'function') recurringTimer.unref()
+  ctx.effect(() => {
+    return () => {
+      clearInterval(recurringTimer)
+    }
+  })
+
   // 暴露一个只读调试信息挂在 ctx 日志里，方便用户在 DSH 启动日志确认加载成功。
   ctx.logger?.info?.('[dsh-cashbook] 肥鱼钱包已加载，账本文件：%s', dbPath)
 }
