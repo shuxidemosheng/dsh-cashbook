@@ -143,6 +143,53 @@ export function shiftIsoDate(iso, deltaDays) {
 }
 
 /**
+ * 校验并规范化汇率字符串（1 单位外币 = X 元人民币）。
+ * 只接受正十进制字符串，最多 6 位小数，例如 "7.28"、"0.1385"。
+ * @param {string} rateStr
+ * @returns {string} 去掉首尾空白后的汇率字符串
+ */
+export function normalizeExchangeRate(rateStr) {
+  if (typeof rateStr !== 'string') {
+    throw new CashbookError('INVALID_RATE', `汇率必须是字符串（例如 "7.28"），收到的是 ${typeof rateStr}`)
+  }
+  const text = rateStr.trim()
+  if (!/^\d+(?:\.\d{1,6})?$/.test(text)) {
+    throw new CashbookError('INVALID_RATE', `汇率格式不正确："${text}"。请使用正十进制字符串、最多 6 位小数，如 "7.28"`)
+  }
+  if (/^0+(?:\.0+)?$/.test(text)) {
+    throw new CashbookError('INVALID_RATE', '汇率必须大于 0')
+  }
+  return text
+}
+
+/**
+ * 把外币金额（整数分）按汇率换算成人民币（整数分），全程整数/BigInt 运算，四舍五入到分。
+ * 公式：round(originalCents × rateScaled / 10^scale)
+ * 例：convertToBaseCents(10000, "7.28") -> 72800（100.00 美元 × 7.28 = 728.00 元）
+ *
+ * @param {number} originalCents 外币整数分
+ * @param {string} rateStr 汇率字符串
+ * @returns {number} 人民币整数分
+ */
+export function convertToBaseCents(originalCents, rateStr) {
+  if (!Number.isInteger(originalCents) || originalCents < 0 || originalCents > MAX_AMOUNT_CENTS) {
+    throw new CashbookError('INVALID_AMOUNT', `原币金额必须是 0~${MAX_AMOUNT_CENTS} 的整数分，收到 ${String(originalCents)}`)
+  }
+  const rate = normalizeExchangeRate(rateStr)
+  const [intPart, fracPart = ''] = rate.split('.')
+  const scale = 10n ** BigInt(fracPart.length)
+  const fracScaled = fracPart.length > 0 ? BigInt(fracPart) : 0n
+  const rateScaled = BigInt(intPart) * scale + fracScaled
+  const product = BigInt(originalCents) * rateScaled
+  // 四舍五入：加半个单位再整除
+  const rounded = (product + scale / 2n) / scale
+  if (rounded > BigInt(MAX_AMOUNT_CENTS)) {
+    throw new CashbookError('AMOUNT_TOO_LARGE', `换算后金额超出允许范围（上限 ${MAX_AMOUNT_CENTS / 100} 元）`)
+  }
+  return Number(rounded)
+}
+
+/**
  * 把“每月第 billingDay 天”落到某个真实月份的具体日期上。
  * 处理月末天数差异：例如设置还款日为 31 号，在 2 月（平年 28 天）自动收敛为 2 月 28 日。
  */

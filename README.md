@@ -25,6 +25,12 @@
 - **报表与看板升级（v0.6.0）**：看板支持月份切换、近 6 个月收支趋势柱状图、分类占比与环比（如餐饮环比 +35%）、净资产曲线、商户消费 Top5、现金流预测与预算预警；`cashbook_report` 可查看报表并导出年度报告（XLSX 含 6 个工作表；HTML 自包含，可在浏览器打印另存为 PDF）。
 - **预算增强（v0.6.0）**：支持月度/年度预算、按账户预算、结转（rollover，上月/上年剩余结转到下期）、80%/100% 阈值预警（`alert_level`：ok / warning / exceeded）与预算变更历史（`budget_history`）。
 - **现金流预测（v0.6.0）**：`cashbook_forecast` 结合定期规则、信用卡还款日（按当前欠款估计）与当月剩余预算摊平，逐日推演未来 1~90 天流动资金余额，给出最低余额日期与下次收入到账前的最低余额。
+- **多账本（v0.7.0）**：`cashbook_ledger` 支持列出/新建/切换账本；每个账本使用独立 SQLite 文件（主库外的账本为 `cashbook-ledger-<id>.sqlite`），账户、交易、预算、定期规则、应收应付、导入批次与附件完全隔离。
+- **多币种（v0.7.0）**：`cashbook_record` 支持 `currency` + `original_amount` + `exchange_rate`，系统用 BigInt 整数运算按汇率精确换算为人民币入账（`amount_cents` 存人民币分，同时保留原币种/原币金额/汇率），统计与预算统一按人民币口径。
+- **标签（v0.7.0）**：交易支持 `tags`（最多 10 个，去重），`cashbook_query` 可按 `tag` 精确筛选（如“出差”），导出 CSV 含标签列。
+- **多人分摊（v0.7.0）**：`cashbook_record` 的 `split_with` 传入其他参与者份额，自己承担剩余部分记为支出，其他人份额自动生成应收（`cashbook_iou`）与 `source=iou` 资金流出交易（如 300 元三人分摊 → 自己支出 100 + 两笔应收各 100）。
+- **小票附件（v0.7.0）**：`cashbook_attachment` 支持 `add` / `list`，附件（jpg/jpeg/png/webp/gif/pdf，≤5 MB）以 BLOB 直接存入账本 SQLite，随账本一起备份，不依赖外部路径。
+- **交易拆分与层级分类（v0.7.0）**：`cashbook_record` / `cashbook_edit_record` 的 `splits` 可把一笔交易按分类拆分（如 300 元超市小票 = 餐饮 200 + 日用 100），报表/预算/分类查询按拆分行归属；分类支持 `parent` 父子层级（内置 日用 → 购物），父分类预算自动包含子分类支出，`cashbook_report` 返回按根分类向上汇总的 `rollup`。
 - **隐私与上下文友好**：月度查询默认只返回聚合统计（不发送商户明细）；明细查询默认对商户名打码（如 `麦***厅`）。账单导入的预览只把统计摘要与脱敏样例交给模型，原始文件不落盘（只记录 SHA-256 指纹）。
 
 ## 环境与兼容性
@@ -58,22 +64,22 @@ dsh plugin --profile <你的profile名> add github:shuxidemosheng/dsh-cashbook#<
 
 > 安全提示：安装任何 DSH 插件都等于在本机以你的用户权限运行第三方代码（可读写文件、访问网络）。安装前请阅读源码。
 
-## 可用工具（共 20 个）
+## 可用工具（共 22 个）
 
 | 工具名 | 类型 | 作用 |
 | --- | --- | --- |
 | `cashbook_accounts` | 只读 | 查询账户余额 / 信用账户当前欠款 / 可用额度 / 账单日与还款日 |
 | `cashbook_manage_account` | 写（需审批） | 新建账户（`cash` / `bank` / `credit` / `other`）或修改资料、归档账户（不物理删除历史） |
-| `cashbook_record` | 写（需审批） | 记支出（`expense`）、收入（`income`）或转账（`transfer`） |
+| `cashbook_record` | 写（需审批） | 记支出（`expense`）、收入（`income`）或转账（`transfer`）；支持多币种（`currency`/`original_amount`/`exchange_rate`）、标签 `tags`、分类拆分 `splits`、多人分摊 `split_with` |
 | `cashbook_summary` | 只读 | 按月查询收入、支出、净结余、余额校准净影响、分类排行与预算执行进度 |
 | `cashbook_recent` | 只读 | 查看最近 N 笔明细（1~50 条，商户名默认脱敏） |
 | `cashbook_budget` | `list` / `history` 只读，其余需审批 | 预算管理：查看（`list`）、设置（`set`，支持月度/年度、按账户、结转）、删除（`delete`）、变更历史（`history`） |
 | `cashbook_bills` | 只读 | 查询未来 N 天（1~90 天）内的信用卡账单日与还款日，适合配合定时任务提醒 |
-| `cashbook_edit_record` | 写（需审批） | 修改交易（`update`）、作废（`void`，必须填原因）、恢复（`restore`） |
+| `cashbook_edit_record` | 写（需审批） | 修改交易（`update`，含 `tags` / `splits`）、作废（`void`，必须填原因）、恢复（`restore`） |
 | `cashbook_reconcile` | 写（需审批） | 余额校准：按用户给出的实际余额生成“余额调整”交易，不计入收支统计 |
 | `cashbook_recurring` | `list` 只读，其余需审批 | 定期记账规则：查看、新增、修改、删除、同步补齐到期交易（`sync`） |
-| `cashbook_category` | `list` 只读，其余需审批 | 查看分类与别名、新增自定义分类（`add`）、给已有分类追加别名（`alias`） |
-| `cashbook_query` | 只读 | 按日期范围、类型、分类、账户、关键词组合查询流水（含全部匹配记录合计） |
+| `cashbook_category` | `list` 只读，其余需审批 | 查看分类与别名（含 `parent` 层级）、新增自定义分类（`add`，可设 `parent`）、给已有分类追加别名（`alias`） |
+| `cashbook_query` | 只读 | 按日期范围、类型、分类（含子分类与拆分）、账户、关键词、标签（`tag`）组合查询流水（含全部匹配记录合计） |
 | `cashbook_export` | 写（需审批） | 导出有效交易为 CSV 或 JSON 文件（绝对路径，拒绝覆盖已有文件） |
 | `cashbook_import` | `preview` / `list` 只读，`commit` / `rollback` 需审批 | 账单导入：解析预览（`preview`，含待确认候选匹配）、确认入账（`commit`，支持 `link_matches` 链接已有交易）、查看批次（`list`）、整批作废（`rollback`） |
 | `cashbook_statement` | 只读 | 按信用卡账单周期汇总某期账单：账期、还款日、本期消费/退款/还款/调整、本期应还与当前欠款 |
@@ -81,7 +87,9 @@ dsh plugin --profile <你的profile名> add github:shuxidemosheng/dsh-cashbook#<
 | `cashbook_close` | `list` 只读，其余需审批 | 月度结账：查看已结账月份（`list`）、结账锁定（`close`）、填原因解锁（`reopen`） |
 | `cashbook_digest` | 只读 | 每日/每周提醒摘要：账单日与还款日、定期规则、预算预警（≥80% 或超支）、临期/逾期应收应付、月末结账提醒、待确认导入批次 |
 | `cashbook_forecast` | 只读 | 现金流预测：未来 1~90 天流动资金逐日推演，含定期规则、信用卡还款日与当月剩余预算摊平，给出最低余额与下次收入到账前最低余额 |
-| `cashbook_report` | `overview` 只读，`export` 需审批 | 报表：收支趋势、分类占比与环比、商户 Top（默认脱敏）、净资产曲线；导出年度报告 XLSX 或可打印 HTML |
+| `cashbook_report` | `overview` 只读，`export` 需审批 | 报表：收支趋势、分类占比与环比、商户 Top（默认脱敏）、净资产曲线、分类向上汇总 `rollup`；导出年度报告 XLSX 或可打印 HTML |
+| `cashbook_ledger` | `list` 只读，其余需审批 | 多账本：列出（`list`）、新建（`create`）、切换当前账本（`use`）；每个账本独立 SQLite 文件 |
+| `cashbook_attachment` | `list` 只读，`add` 需审批 | 小票附件：查看（`list`，可按 `tx_id` 过滤）、添加（`add`，绝对路径，图片/PDF ≤5 MB，存入账本 BLOB） |
 
 ### 记账口径说明
 
@@ -94,6 +102,9 @@ dsh plugin --profile <你的profile名> add github:shuxidemosheng/dsh-cashbook#<
 - **预算与预警口径**：`rollover=true` 时，月度预算把上一个月剩余（可为负，即超支也结转）计入本月有效额度，年度预算结转上一整年剩余；`alert_level` 在超支时为 `exceeded`，使用率 ≥80% 时为 `warning`，否则 `ok`。按账户预算只统计该账户名下的支出。
 - **现金流预测口径**：只统计非信用账户（现金/储蓄卡/其他）的流动资金；信用卡消费不直接扣减流动资金，但会在下一次还款日按当前欠款估计一次流出；当月剩余月度预算按天均匀摊平（优先总预算 `*`，否则各分类剩余之和）。
 - **年度报告导出**：XLSX 为纯 JS 生成的标准 OOXML 工作簿（6 个工作表：年度汇总、月度明细、分类统计、商户排行、当前预算、预算变更历史）；HTML 为自包含可打印页面，浏览器打开后 Ctrl+P 可另存为 PDF（不依赖中文字体嵌入）。
+- **多账本口径**：默认账本使用主库；其他账本存放在同目录 `cashbook-ledger-<id>.sqlite`，切换后所有工具与看板都作用于当前账本，各账本数据完全隔离。
+- **多币种口径**：账本本位币为人民币；外币交易按 `original_amount × exchange_rate` 用 BigInt 四舍五入到分入账，统计/预算/净资产均按人民币口径。
+- **拆分与分摊口径**：`splits` 把一笔交易按分类拆分，报表/预算按拆分行归属，交易总额不变；`split_with` 把其他人份额转为应收（`source=iou` 交易只影响余额，不计支出），自己只承担剩余部分。拆分与分摊目前仅支持 CNY，`split_with` 仅支持支出。
 - **应收应付（`source = iou`）不计入收支与预算**：垫付/借入/核销产生的资金交易只影响账户余额，与余额校准类似单列，不污染收入、支出与预算统计。
 - **月度结账锁定**：已结账月份不允许记账、改账、作废、对账、导入、核销，定期规则同步也会跳过该月；需要修改必须先 `cashbook_close action="reopen"`（填原因）。
 - **账期口径**：账单月 M 的账期 = 上月账单日次日 ~ 本月账单日（含两端）；还款日 ≤ 账单日时自动顺延到次月。与自然月 `cashbook_summary` 相互独立，可按需选用。
@@ -130,7 +141,7 @@ npm install
 npm test
 ```
 
-测试基于 Node 内置测试运行器（`node:test`），覆盖金额精度、收支与信用还款口径、幂等去重、预算计算与增强（年度/按账户/结转/历史/迁移）、备份一致性、旧账本迁移、编辑/作废/对账/定期规则/分类别名/条件查询/导出、账单解析（CSV / XLSX / 编码 / 去重 / 暂存提交回滚 / 候选匹配与链接）、信用卡账期、应收应付核销、月度结账锁定、每日摘要、报表与净资产、现金流预测、年度报告 XLSX 回读/HTML 转义与审批门禁逻辑，测试过程不会删除任何文件。
+测试基于 Node 内置测试运行器（`node:test`），覆盖金额精度、收支与信用还款口径、幂等去重、预算计算与增强（年度/按账户/结转/历史/迁移）、备份一致性、旧账本迁移、编辑/作废/对账/定期规则/分类别名与层级/条件查询/导出、账单解析（CSV / XLSX / 编码 / 去重 / 暂存提交回滚 / 候选匹配与链接）、信用卡账期、应收应付核销、月度结账锁定、每日摘要、报表与净资产、现金流预测、年度报告 XLSX 回读/HTML 转义、多币种/标签/交易拆分/多人分摊/附件/多账本与审批门禁逻辑，测试过程不会删除任何文件。
 
 ## License
 

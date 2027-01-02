@@ -32,7 +32,7 @@
  */
 
 import { DatabaseSync } from 'node:sqlite'
-import { randomUUID } from 'node:crypto'
+import { randomUUID, createHash } from 'node:crypto'
 import { existsSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import {
@@ -45,6 +45,8 @@ import {
   shiftIsoDate,
   daysInMonth,
   dayInMonthIso,
+  normalizeExchangeRate,
+  convertToBaseCents,
 } from './money.js'
 
 export const ACCOUNT_TYPES = ['cash', 'bank', 'credit', 'other']
@@ -58,7 +60,8 @@ export const IOU_STATUSES = ['open', 'settled', 'voided']
 export const BUILTIN_CATEGORIES = [
   { name: '餐饮', kind: 'expense', aliases: ['吃', '吃饭', '早饭', '午饭', '晚饭', '夜宵', '外卖', '食物', '饮品', '奶茶', '咖啡'] },
   { name: '交通', kind: 'expense', aliases: ['打车', '地铁', '公交', '出租车', '网约车', '高铁', '火车票', '机票', '油费', '停车'] },
-  { name: '购物', kind: 'expense', aliases: ['日用品', '衣服', '鞋', '网购', '淘宝', '京东', '拼多多', '超市'] },
+  { name: '购物', kind: 'expense', aliases: ['衣服', '鞋', '网购', '淘宝', '京东', '拼多多', '超市'] },
+  { name: '日用', kind: 'expense', parent: '购物', aliases: ['日用品'] },
   { name: '居住', kind: 'expense', aliases: ['房租', '水电', '水电费', '物业', '燃气', '电费', '水费', '房贷'] },
   { name: '通讯', kind: 'expense', aliases: ['话费', '手机费', '流量', '宽带', '网费'] },
   { name: '娱乐', kind: 'expense', aliases: ['游戏', '电影', '会员', '视频会员', '旅游', '演出', 'KTV'] },
@@ -194,7 +197,11 @@ CREATE TABLE IF NOT EXISTS transactions (
   updated_at TEXT,
   source TEXT NOT NULL DEFAULT 'manual',
   external_id TEXT,
-  import_batch_id TEXT
+  import_batch_id TEXT,
+  currency TEXT NOT NULL DEFAULT 'CNY',
+  original_amount_cents INTEGER,
+  exchange_rate TEXT,
+  tags TEXT NOT NULL DEFAULT '[]'
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_tx_occurred_kind ON transactions(occurred_on, kind);
@@ -231,7 +238,8 @@ CREATE TABLE IF NOT EXISTS categories (
   kind TEXT NOT NULL CHECK (kind IN ('expense', 'income')),
   aliases TEXT NOT NULL DEFAULT '[]',
   is_builtin INTEGER NOT NULL DEFAULT 0 CHECK (is_builtin IN (0, 1)),
-  sort_order INTEGER NOT NULL DEFAULT 0
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  parent TEXT NOT NULL DEFAULT ''
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS recurring_rules (
@@ -343,6 +351,42 @@ CREATE TABLE IF NOT EXISTS period_closes (
   closed_at TEXT NOT NULL,
   note TEXT,
   summary_json TEXT NOT NULL DEFAULT '{}'
+) STRICT;
+
+-- 交易拆分（v0.7.0）：一笔交易按分类拆成多份（如超市小票 300 元 = 餐饮 200 + 日用 100）。
+-- 有拆分行时，报表/预算/分类查询按拆分行归属分类；transactions.amount_cents 仍是总额。
+CREATE TABLE IF NOT EXISTS transaction_splits (
+  id TEXT PRIMARY KEY,
+  tx_id TEXT NOT NULL REFERENCES transactions(id),
+  category TEXT NOT NULL,
+  amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+  note TEXT
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_tx_splits_tx ON transaction_splits(tx_id);
+
+-- 小票附件（v0.7.0）：直接存进 SQLite BLOB（随账本一起备份，不依赖外部路径）。
+CREATE TABLE IF NOT EXISTS attachments (
+  id TEXT PRIMARY KEY,
+  tx_id TEXT NOT NULL REFERENCES transactions(id),
+  file_name TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  sha256 TEXT NOT NULL,
+  data BLOB NOT NULL,
+  created_at TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_attachments_tx ON attachments(tx_id);
+
+-- 多账本（v0.7.0）：账本注册表与全局设置存放在主账本库中；其他账本各自使用独立的 SQLite 文件。
+CREATE TABLE IF NOT EXISTS app_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS ledgers (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  file_name TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
 ) STRICT;
 `
 
@@ -476,6 +520,7 @@ export class CashbookStore {
       // recursive: true 表示父目录不存在时自动逐级创建，已存在也不报错。
       mkdirSync(dirname(dbPath), { recursive: true })
     }
+    this.dbPath = dbPath
     this.db = new DatabaseSync(dbPath)
     // journal_mode = WAL：读写并发更稳；foreign_keys = ON：SQLite 默认【关闭】外键约束，必须每个连接手动打开！
     // busy_timeout = 3000：遇到短暂写锁时最多等 3 秒再报“database is locked”，而不是立刻失败。
@@ -501,6 +546,11 @@ export class CashbookStore {
     // v0.4.0 账单导入：外部单号（微信交易单号 / 支付宝交易号 / 银行流水号）与所属批次。
     addCol('external_id', 'TEXT')
     addCol('import_batch_id', 'TEXT')
+    // v0.7.0：多币种（原币种/原币金额/汇率）、标签。
+    addCol('currency', "TEXT NOT NULL DEFAULT 'CNY'")
+    addCol('original_amount_cents', 'INTEGER')
+    addCol('exchange_rate', 'TEXT')
+    addCol('tags', "TEXT NOT NULL DEFAULT '[]'")
     // 依赖 voided_at 列的索引必须在补列之后创建（新库旧库此时都已有该列）。
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_tx_voided ON transactions(voided_at)')
     // 外部单号唯一索引（部分索引：只约束已填 external_id 的行）——同一笔账单无论重复导入多少次都只入账一次。
@@ -530,11 +580,14 @@ export class CashbookStore {
       `)
       this.db.exec('DROP TABLE budgets_legacy_v05')
     }
+    // v0.7.0：categories 新增父子层级列 parent（旧库补列）。
+    const categoryCols = new Set(this.db.prepare('PRAGMA table_info(categories)').all().map((c) => c.name))
+    if (!categoryCols.has('parent')) this.db.exec("ALTER TABLE categories ADD COLUMN parent TEXT NOT NULL DEFAULT ''")
     // 内置分类只补缺失项（INSERT OR IGNORE），用户自定义的分类与别名不会被覆盖。
     const ins = this.db.prepare(
-      'INSERT OR IGNORE INTO categories (name, kind, aliases, is_builtin, sort_order) VALUES (?, ?, ?, 1, ?)',
+      'INSERT OR IGNORE INTO categories (name, kind, aliases, is_builtin, sort_order, parent) VALUES (?, ?, ?, 1, ?, ?)',
     )
-    BUILTIN_CATEGORIES.forEach((c, i) => ins.run(c.name, c.kind, JSON.stringify(c.aliases || []), i))
+    BUILTIN_CATEGORIES.forEach((c, i) => ins.run(c.name, c.kind, JSON.stringify(c.aliases || []), i, c.parent || ''))
   }
 
   /** 关闭数据库连接。设计成幂等：重复调用 close() 不会抛错（方便 Cordis 插件卸载时安全清理）。 */
@@ -777,18 +830,71 @@ export class CashbookStore {
     return text
   }
 
-  /** 列出全部分类（含别名）。 */
+  /** 列出全部分类（含别名与父分类 parent）。 */
   listCategories() {
-    return this.db.prepare('SELECT name, kind, aliases, is_builtin FROM categories ORDER BY kind, sort_order, name').all()
-      .map((r) => ({ name: r.name, kind: r.kind, aliases: JSON.parse(r.aliases || '[]'), builtin: r.is_builtin === 1 }))
+    return this.db.prepare('SELECT name, kind, aliases, is_builtin, parent FROM categories ORDER BY kind, sort_order, name').all()
+      .map((r) => ({
+        name: r.name,
+        kind: r.kind,
+        aliases: JSON.parse(r.aliases || '[]'),
+        builtin: r.is_builtin === 1,
+        parent: r.parent ?? '',
+      }))
   }
 
   /**
-   * 新增自定义分类（或给已有分类追加别名）。
+   * 返回某分类自身及其全部后代分类名（用于报表向上汇总与父分类预算统计）。
+   * 例：购物 -> 日用，则 categoryWithDescendants('购物') = ['购物','日用']。
+   */
+  #categoryDescendants(name) {
+    const rows = this.db.prepare('SELECT name, parent FROM categories').all()
+    const childrenOf = new Map()
+    for (const r of rows) {
+      const p = r.parent ?? ''
+      if (!childrenOf.has(p)) childrenOf.set(p, [])
+      childrenOf.get(p).push(r.name)
+    }
+    const out = []
+    const stack = [name]
+    const seen = new Set()
+    while (stack.length > 0) {
+      const cur = stack.pop()
+      if (seen.has(cur)) continue
+      seen.add(cur)
+      out.push(cur)
+      for (const child of childrenOf.get(cur) ?? []) stack.push(child)
+    }
+    return out
+  }
+
+  /** 校验父分类：必须存在、同 kind、不是自己，且不能形成环。返回规范化后的父分类名（'' 表示无父级）。 */
+  #validateCategoryParent(cat, kind, parent) {
+    if (parent === undefined || parent === null || String(parent).trim() === '') return ''
+    const pname = requireText(parent, '父分类', 30)
+    if (pname === cat) throw new CashbookError('INVALID_PARAM', `分类"${cat}"不能把自己设为父分类`)
+    const prow = this.db.prepare('SELECT * FROM categories WHERE name = ?').get(pname)
+    if (!prow) throw new CashbookError('CATEGORY_NOT_FOUND', `父分类"${pname}"不存在，请先创建父分类`)
+    if (prow.kind !== kind) throw new CashbookError('CATEGORY_KIND_CONFLICT', `父分类"${pname}"的类型是 ${prow.kind}，与子分类类型 ${kind} 不一致`)
+    // 环检测：从父分类一路向上，若遇到自己说明成环
+    let cursor = prow.parent ?? ''
+    const visited = new Set([pname])
+    while (cursor) {
+      if (cursor === cat) throw new CashbookError('CATEGORY_CYCLE', `把"${pname}"设为"${cat}"的父分类会形成循环层级`)
+      if (visited.has(cursor)) break
+      visited.add(cursor)
+      const up = this.db.prepare('SELECT parent FROM categories WHERE name = ?').get(cursor)
+      cursor = up?.parent ?? ''
+    }
+    return pname
+  }
+
+  /**
+   * 新增自定义分类（或给已有分类追加别名 / 调整父分类）。
    * 注意：同名分类已存在时【不会覆盖原有别名】——若 kind 一致则把新别名合并追加进去（保留内置/已有别名），
    * 若 kind 不一致则直接报错（同名分类不能同时属于支出与收入，否则分类归并会产生歧义）。
+   * parent 可选：设置父分类形成层级（如 日用 → 购物），报表可按父分类向上汇总。
    */
-  addCategory({ name, kind, aliases = [] }) {
+  addCategory({ name, kind, aliases = [], parent }) {
     const cat = requireText(name, '分类名', 30)
     if (!['expense', 'income'].includes(kind)) {
       throw new CashbookError('INVALID_PARAM', '分类类型 kind 必须是 expense（支出）或 income（收入）')
@@ -805,6 +911,7 @@ export class CashbookStore {
             `分类"${cat}"已存在且类型为 ${existing.kind}，不能按 ${kind} 类型新增同名分类；请换一个分类名，或用 action="alias" 给已有分类追加别名`,
           )
         }
+        const nextParent = parent !== undefined ? this.#validateCategoryParent(cat, kind, parent) : (existing.parent ?? '')
         // 合并别名：保留原有别名，只追加尚未存在的新别名（大小写不敏感去重），最多保留 50 个。
         const merged = JSON.parse(existing.aliases || '[]')
         const seen = new Set(merged.map((a) => String(a).toLowerCase()))
@@ -814,9 +921,10 @@ export class CashbookStore {
           seen.add(key)
           merged.push(al)
         }
-        this.db.prepare('UPDATE categories SET aliases = ? WHERE name = ?').run(JSON.stringify(merged), cat)
-        return { name: cat, kind: existing.kind, aliases: merged }
+        this.db.prepare('UPDATE categories SET aliases = ?, parent = ? WHERE name = ?').run(JSON.stringify(merged), nextParent, cat)
+        return { name: cat, kind: existing.kind, aliases: merged, parent: nextParent }
       }
+      const parentName = this.#validateCategoryParent(cat, kind, parent)
       const list = []
       const seen = new Set()
       for (const al of incoming) {
@@ -826,9 +934,9 @@ export class CashbookStore {
         list.push(al)
       }
       this.db.prepare(`
-        INSERT INTO categories (name, kind, aliases, is_builtin, sort_order) VALUES (?, ?, ?, 0, 999)
-      `).run(cat, kind, JSON.stringify(list))
-      return { name: cat, kind, aliases: list }
+        INSERT INTO categories (name, kind, aliases, is_builtin, sort_order, parent) VALUES (?, ?, ?, 0, 999, ?)
+      `).run(cat, kind, JSON.stringify(list), parentName)
+      return { name: cat, kind, aliases: list, parent: parentName }
     })
   }
 
@@ -858,12 +966,79 @@ export class CashbookStore {
    *   source?: 'manual'|'reconcile'|'recurring'
    * }} input
    */
+  /** 规范化标签数组：去重（大小写不敏感）、最多 10 个、每个最多 20 字。 */
+  #normalizeTags(tags) {
+    if (!Array.isArray(tags)) throw new CashbookError('INVALID_PARAM', 'tags 必须是字符串数组')
+    const out = []
+    const seen = new Set()
+    for (const t of tags) {
+      const text = requireText(t, '标签', 20)
+      const key = text.toLowerCase()
+      if (seen.has(key)) continue
+      if (out.length >= 10) throw new CashbookError('INVALID_PARAM', '标签最多 10 个')
+      seen.add(key)
+      out.push(text)
+    }
+    return out
+  }
+
+  /** 规范化分类拆分明细：至少 2 项、每项金额为正整数分、合计必须等于交易总额。 */
+  #normalizeSplits(splits, kind, amountCents) {
+    if (kind === 'transfer') throw new CashbookError('INVALID_PARAM', '转账交易不支持分类拆分')
+    if (!Array.isArray(splits) || splits.length < 2) {
+      throw new CashbookError('INVALID_PARAM', '分类拆分明细 splits 至少需要 2 项')
+    }
+    if (splits.length > 20) throw new CashbookError('INVALID_PARAM', '分类拆分明细最多 20 项')
+    const catKind = kind === 'income' ? 'income' : 'expense'
+    const out = []
+    let sum = 0
+    for (const s of splits) {
+      if (!s || typeof s.category !== 'string' || s.category.trim() === '') {
+        throw new CashbookError('INVALID_PARAM', '拆分明细每项必须提供 category')
+      }
+      const category = this.normalizeCategory(catKind, s.category)
+      const cents = s.amountCents
+      if (!Number.isInteger(cents) || cents <= 0 || cents > MAX_AMOUNT_CENTS) {
+        throw new CashbookError('INVALID_AMOUNT', `拆分明细金额必须为正整数分，收到 ${String(cents)}`)
+      }
+      const note = s.note !== undefined && s.note !== null && String(s.note).trim() !== ''
+        ? requireText(s.note, '拆分备注', 100) : null
+      out.push({ category, amountCents: cents, note })
+      sum += cents
+    }
+    if (sum !== amountCents) {
+      throw new CashbookError('INVALID_PARAM', `拆分明细合计 ¥${formatCents(sum)} 必须等于交易金额 ¥${formatCents(amountCents)}`)
+    }
+    return out
+  }
+
   recordTransaction(input) {
     const { kind } = input
     if (!TX_KINDS.includes(kind)) {
       throw new CashbookError('INVALID_KIND', `交易类型 kind 必须是 expense / income / transfer，收到 "${String(kind)}"`)
     }
-    const { amountCents } = input
+    // 多币种（v0.7.0）：currency 默认 CNY；外币交易需提供原币金额与汇率，amount_cents 存换算后的人民币分。
+    const currency = input.currency !== undefined ? String(input.currency).trim().toUpperCase() : 'CNY'
+    if (!/^[A-Z]{3}$/.test(currency)) {
+      throw new CashbookError('INVALID_PARAM', `币种 currency 必须是 3 位字母代码（如 CNY / USD），收到 "${String(input.currency)}"`)
+    }
+    let amountCents = input.amountCents
+    let originalAmountCents = null
+    let exchangeRate = null
+    if (currency !== 'CNY') {
+      if (kind === 'transfer') throw new CashbookError('INVALID_PARAM', '多币种目前仅支持支出/收入交易，转账请使用 CNY')
+      if (!Number.isInteger(input.originalAmountCents) || input.originalAmountCents <= 0 || input.originalAmountCents > MAX_AMOUNT_CENTS) {
+        throw new CashbookError('INVALID_AMOUNT', `外币交易必须提供原币金额（正整数分），收到 ${String(input.originalAmountCents)}`)
+      }
+      exchangeRate = normalizeExchangeRate(input.exchangeRate)
+      const converted = convertToBaseCents(input.originalAmountCents, exchangeRate)
+      if (converted <= 0) throw new CashbookError('INVALID_AMOUNT', '换算后的人民币金额必须大于 0')
+      if (amountCents !== undefined && amountCents !== converted) {
+        throw new CashbookError('INVALID_AMOUNT', `amountCents 与外币换算结果不一致（换算结果 ${converted} 分）`)
+      }
+      amountCents = converted
+      originalAmountCents = input.originalAmountCents
+    }
     if (!Number.isInteger(amountCents) || amountCents <= 0 || amountCents > MAX_AMOUNT_CENTS) {
       throw new CashbookError('INVALID_AMOUNT', `金额必须为正整数分（且不超过 ${MAX_AMOUNT_CENTS / 100} 元），收到 ${String(amountCents)}`)
     }
@@ -877,8 +1052,40 @@ export class CashbookStore {
     if (!TX_SOURCES.includes(source)) {
       throw new CashbookError('INVALID_PARAM', `交易来源 source 必须是 ${TX_SOURCES.join(' / ')}，收到 "${String(source)}"`)
     }
+    const tags = input.tags !== undefined ? this.#normalizeTags(input.tags) : []
+
+    // 多人分摊（v0.7.0）：total = 自己的份额 + 其他人份额；其他人份额转为应收（source=iou 交易只影响余额，不计支出）。
+    let splitWith = []
+    let ownAmountCents = amountCents
+    if (input.splitWith !== undefined) {
+      if (kind !== 'expense') throw new CashbookError('INVALID_PARAM', '多人分摊目前仅支持支出交易（split_with）')
+      if (currency !== 'CNY') throw new CashbookError('INVALID_PARAM', '多人分摊目前仅支持 CNY 交易')
+      if (!Array.isArray(input.splitWith) || input.splitWith.length < 1 || input.splitWith.length > 20) {
+        throw new CashbookError('INVALID_PARAM', 'splitWith 必须是 1~20 个 { name, amountCents } 的数组')
+      }
+      let othersSum = 0
+      const seenNames = new Set()
+      for (const s of input.splitWith) {
+        if (!s || typeof s.name !== 'string' || s.name.trim() === '') {
+          throw new CashbookError('INVALID_PARAM', '分摊对象必须提供 name（姓名）')
+        }
+        const name = requireText(s.name, '分摊对象姓名', 40)
+        if (seenNames.has(name)) throw new CashbookError('INVALID_PARAM', `分摊对象"${name}"重复`)
+        seenNames.add(name)
+        if (!Number.isInteger(s.amountCents) || s.amountCents <= 0 || s.amountCents > MAX_AMOUNT_CENTS) {
+          throw new CashbookError('INVALID_AMOUNT', `分摊对象"${name}"的金额必须为正整数分，收到 ${String(s.amountCents)}`)
+        }
+        othersSum += s.amountCents
+        splitWith.push({ name, amountCents: s.amountCents })
+      }
+      if (othersSum >= amountCents) {
+        throw new CashbookError('INVALID_PARAM', `其他人分摊合计 ¥${formatCents(othersSum)} 必须小于交易总额 ¥${formatCents(amountCents)}（自己至少要承担 1 分）`)
+      }
+      ownAmountCents = amountCents - othersSum
+    }
 
     let category
+    let splits = null
     if (kind === 'transfer') {
       if (input.account !== undefined) {
         throw new CashbookError('INVALID_PARAM', 'kind 为 transfer 时请使用 fromAccount 和 toAccount 指定转出/转入账户，不要再传 account')
@@ -891,9 +1098,15 @@ export class CashbookStore {
       if (input.account === undefined) {
         throw new CashbookError('INVALID_PARAM', `kind 为 ${kind} 时必须提供 account（账户名）`)
       }
-      const defaultCategory = kind === 'expense' ? '未分类' : '其他收入'
-      // 用户给了分类就做别名归并；没给就使用默认值（“未分类”不参与归并）。
-      category = input.category !== undefined ? this.normalizeCategory(kind, input.category) : defaultCategory
+      if (input.splits !== undefined) {
+        if (currency !== 'CNY') throw new CashbookError('INVALID_PARAM', '分类拆分目前仅支持 CNY 交易')
+        splits = this.#normalizeSplits(input.splits, kind, amountCents)
+        category = splits[0].category
+      } else {
+        const defaultCategory = kind === 'expense' ? '未分类' : '其他收入'
+        // 用户给了分类就做别名归并；没给就使用默认值（“未分类”不参与归并）。
+        category = input.category !== undefined ? this.normalizeCategory(kind, input.category) : defaultCategory
+      }
     }
 
     return this.#tx(() => {
@@ -904,7 +1117,7 @@ export class CashbookStore {
           transaction: this.#mapTx(existing),
           duplicated: true,
           // 如果同一个幂等键却传了不同的金额/类型，说明模型可能把两笔不同消费错用了同一个键，单独标记提醒！
-          idempotencyMismatch: existing.amount_cents !== amountCents || existing.kind !== kind,
+          idempotencyMismatch: existing.amount_cents !== ownAmountCents || existing.kind !== kind,
           balancesAfter: this.#involvedBalances(existing),
         }
       }
@@ -926,23 +1139,52 @@ export class CashbookStore {
         accountId = account.id
       }
 
-      // 第三步：写入交易记录
+      // 第三步：写入交易记录（多人分摊时这里写的是“自己承担的部分”，其他人份额随后写成应收）
       const id = randomUUID()
+      const now = new Date().toISOString()
       this.db.prepare(`
         INSERT INTO transactions
-          (id, idempotency_key, kind, amount_cents, account_id, from_account_id, to_account_id, category, merchant, note, occurred_on, created_at, source)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          (id, idempotency_key, kind, amount_cents, account_id, from_account_id, to_account_id, category, merchant, note, occurred_on, created_at, source, currency, original_amount_cents, exchange_rate, tags)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
-        id, idempotencyKey, kind, amountCents, accountId, fromAccountId, toAccountId,
-        category, merchant, note, occurredOn, new Date().toISOString(), source,
+        id, idempotencyKey, kind, ownAmountCents, accountId, fromAccountId, toAccountId,
+        category, merchant, note, occurredOn, now, source,
+        currency, originalAmountCents, exchangeRate, JSON.stringify(tags),
       )
+      if (splits) {
+        const insSplit = this.db.prepare('INSERT INTO transaction_splits (id, tx_id, category, amount_cents, note) VALUES (?, ?, ?, ?, ?)')
+        for (const s of splits) insSplit.run(randomUUID(), id, s.category, s.amountCents, s.note)
+      }
+      // 多人分摊：为每位其他人的份额生成一条应收（iou）与对应的 source='iou' 资金流出交易（不计支出统计）。
+      const splitIous = []
+      if (splitWith.length > 0) {
+        const insIou = this.db.prepare(`
+          INSERT INTO ious (id, kind, title, counterparty, amount_cents, settled_cents, status, occurred_on, due_on, note, create_tx_id, created_at, updated_at)
+          VALUES (?, 'receivable', ?, ?, ?, 0, 'open', ?, NULL, ?, ?, ?, ?)
+        `)
+        const insIouTx = this.db.prepare(`
+          INSERT INTO transactions
+            (id, idempotency_key, kind, amount_cents, account_id, category, merchant, note, occurred_on, created_at, source, currency, tags)
+          VALUES (?, ?, 'expense', ?, ?, '应收垫付', ?, ?, ?, ?, 'iou', 'CNY', '[]')
+        `)
+        const label = merchant || category || '消费'
+        splitWith.forEach((s, index) => {
+          const iouId = randomUUID()
+          const txId = randomUUID()
+          insIouTx.run(txId, `${idempotencyKey}:split:${index}`, s.amountCents, accountId, s.name, `分摊：${label}（总额 ¥${formatCents(amountCents)}）`, occurredOn, now)
+          insIou.run(iouId, `${label} 分摊-${s.name}`, s.name, s.amountCents, occurredOn, `分摊自：${label}`, txId, now, now)
+          splitIous.push(this.#mapIou(this.db.prepare('SELECT * FROM ious WHERE id = ?').get(iouId)))
+        })
+      }
       const inserted = this.db.prepare('SELECT * FROM transactions WHERE id = ?').get(id)
-      return {
+      const out = {
         transaction: this.#mapTx(inserted),
         duplicated: false,
         idempotencyMismatch: false,
         balancesAfter: this.#involvedBalances(inserted),
       }
+      if (splitIous.length > 0) out.splitIous = splitIous
+      return out
     })
   }
 
@@ -975,9 +1217,22 @@ export class CashbookStore {
       const occurredOn = patch.occurredOn !== undefined ? (parseIsoDate(patch.occurredOn), patch.occurredOn) : row.occurred_on
       const merchant = patch.merchant !== undefined ? requireText(patch.merchant, '商户名', 80) : row.merchant
       const note = patch.note !== undefined ? requireText(patch.note, '备注', 200) : row.note
-      const category = patch.category !== undefined
-        ? this.normalizeCategory(row.kind === 'income' ? 'income' : 'expense', patch.category)
-        : row.category
+      const tags = patch.tags !== undefined ? this.#normalizeTags(patch.tags) : JSON.parse(row.tags || '[]')
+      let splits = null
+      let clearSplits = false
+      if (patch.splits !== undefined) {
+        if (Array.isArray(patch.splits) && patch.splits.length === 0) clearSplits = true
+        else splits = this.#normalizeSplits(patch.splits, row.kind, amountCents)
+      } else if (row.amount_cents !== amountCents) {
+        const hasSplits = this.db.prepare('SELECT 1 AS hit FROM transaction_splits WHERE tx_id = ? LIMIT 1').get(row.id)
+        if (hasSplits) {
+          throw new CashbookError('INVALID_PARAM', '该交易已拆分分类，修改金额时必须同时提供新的 splits（合计等于新金额），或传 splits: [] 清除拆分')
+        }
+      }
+      let category
+      if (splits) category = splits[0].category
+      else if (patch.category !== undefined) category = this.normalizeCategory(row.kind === 'income' ? 'income' : 'expense', patch.category)
+      else category = row.category
 
       let accountId = row.account_id
       let fromAccountId = row.from_account_id
@@ -998,9 +1253,17 @@ export class CashbookStore {
 
       this.db.prepare(`
         UPDATE transactions SET amount_cents = ?, category = ?, merchant = ?, note = ?, occurred_on = ?,
-          account_id = ?, from_account_id = ?, to_account_id = ?, updated_at = ?
+          account_id = ?, from_account_id = ?, to_account_id = ?, updated_at = ?, tags = ?
         WHERE id = ?
-      `).run(amountCents, category, merchant, note, occurredOn, accountId, fromAccountId, toAccountId, new Date().toISOString(), row.id)
+      `).run(amountCents, category, merchant, note, occurredOn, accountId, fromAccountId, toAccountId, new Date().toISOString(), JSON.stringify(tags), row.id)
+      // 分类拆分：传了 splits 就整体替换（空数组表示清除拆分）。
+      if (patch.splits !== undefined) {
+        this.db.prepare('DELETE FROM transaction_splits WHERE tx_id = ?').run(row.id)
+        if (splits) {
+          const insSplit = this.db.prepare('INSERT INTO transaction_splits (id, tx_id, category, amount_cents, note) VALUES (?, ?, ?, ?, ?)')
+          for (const s of splits) insSplit.run(randomUUID(), row.id, s.category, s.amountCents, s.note)
+        }
+      }
       // 分类学习：用户明确修改了分类、且交易带商户名（非转账）时，记住“商户 → 分类”规则。
       // 账单导入时优先套用 learned 规则，让同一商户的下一次导入自动归到用户习惯的分类。
       if (patch.category !== undefined && merchant && row.kind !== 'transfer') {
@@ -1105,15 +1368,31 @@ export class CashbookStore {
   #mapTx(row) {
     const nameStmt = this.db.prepare('SELECT name FROM accounts WHERE id = ?')
     const nameOf = (id) => (id ? (nameStmt.get(id)?.name ?? id) : '')
+    let tags = []
+    try { tags = JSON.parse(row.tags || '[]') } catch { tags = [] }
+    const splitRows = this.db.prepare('SELECT category, amount_cents, note FROM transaction_splits WHERE tx_id = ? ORDER BY rowid').all(row.id)
+    const currency = row.currency ?? 'CNY'
+    const originalCents = row.original_amount_cents ?? row.amount_cents
     const out = {
       id: row.id,
       kind: row.kind,
       amount_cents: row.amount_cents,
       amount_yuan: formatCents(row.amount_cents),
+      currency,
+      original_amount_cents: originalCents,
+      original_amount_yuan: formatCents(originalCents),
+      exchange_rate: row.exchange_rate ?? '1',
       category: row.category,
       occurred_on: row.occurred_on,
       merchant: row.merchant ?? '',
       note: row.note ?? '',
+      tags,
+      splits: splitRows.map((s) => ({
+        category: s.category,
+        amount_cents: s.amount_cents,
+        amount_yuan: formatCents(s.amount_cents),
+        note: s.note ?? '',
+      })),
       source: row.source ?? 'manual',
       voided: Boolean(row.voided_at),
     }
@@ -1169,17 +1448,26 @@ export class CashbookStore {
     const expenseCents = totals.expense_cents ?? 0
     const adjustmentCents = adjustment.adj ?? 0
 
-    // 支出分类排行：最多保留前 20 类，超出的合并为一行，防止模型乱建 100 个分类撑爆上下文。
+    // 支出分类排行（拆分感知）：有拆分的交易按拆分行归属分类，未拆分的按交易本身分类。
+    // 最多保留前 20 类，超出的合并为一行，防止模型乱建 100 个分类撑爆上下文。
     const rawCats = this.db.prepare(`
-      SELECT category, SUM(amount_cents) AS total_cents, COUNT(*) AS cnt
-      FROM transactions
-      WHERE ${statFilter} AND kind = 'expense'
+      SELECT category, SUM(amt) AS total_cents, COUNT(*) AS cnt FROM (
+        SELECT s.category AS category, s.amount_cents AS amt
+        FROM transaction_splits s JOIN transactions t ON t.id = s.tx_id
+        WHERE t.occurred_on >= ? AND t.occurred_on < ? AND t.voided_at IS NULL AND t.source NOT IN ('reconcile', 'iou') AND t.kind = 'expense'
+        UNION ALL
+        SELECT t.category AS category, t.amount_cents AS amt
+        FROM transactions t
+        WHERE t.occurred_on >= ? AND t.occurred_on < ? AND t.voided_at IS NULL AND t.source NOT IN ('reconcile', 'iou') AND t.kind = 'expense'
+          AND NOT EXISTS (SELECT 1 FROM transaction_splits s WHERE s.tx_id = t.id)
+      )
       GROUP BY category
       ORDER BY total_cents DESC, category ASC
-    `).all(start, nextStart)
-    const expenseByCategory = new Map(rawCats.map((r) => [r.category, r.total_cents]))
+    `).all(start, nextStart, start, nextStart)
+    const parentMap = new Map(this.db.prepare('SELECT name, parent FROM categories').all().map((c) => [c.name, c.parent ?? '']))
     const categories = rawCats.slice(0, 20).map((r) => ({
       category: r.category,
+      parent: parentMap.get(r.category) ?? '',
       expense_cents: r.total_cents,
       expense_yuan: formatCents(r.total_cents),
       count: r.cnt,
@@ -1189,6 +1477,7 @@ export class CashbookStore {
       const restCents = rest.reduce((acc, r) => acc + r.total_cents, 0)
       categories.push({
         category: `其余 ${rest.length} 个分类合计`,
+        parent: '',
         expense_cents: restCents,
         expense_yuan: formatCents(restCents),
         count: rest.reduce((acc, r) => acc + r.cnt, 0),
@@ -1244,7 +1533,16 @@ export class CashbookStore {
     }
     if (input.category !== undefined) {
       const kindForNorm = input.kind === 'income' ? 'income' : 'expense'
-      where.push('category = ?'); params.push(this.normalizeCategory(kindForNorm, input.category))
+      // 层级 + 拆分：父分类查询包含子分类；已拆分交易按拆分行匹配分类。
+      const cats = this.#categoryDescendants(this.normalizeCategory(kindForNorm, input.category))
+      const ph = cats.map(() => '?').join(', ')
+      where.push(`(category IN (${ph}) OR EXISTS (SELECT 1 FROM transaction_splits s WHERE s.tx_id = transactions.id AND s.category IN (${ph})))`)
+      params.push(...cats, ...cats)
+    }
+    if (input.tag !== undefined) {
+      const tag = requireText(input.tag, '标签', 20)
+      where.push('EXISTS (SELECT 1 FROM json_each(transactions.tags) WHERE json_each.value = ?)')
+      params.push(tag)
     }
     if (input.account !== undefined) {
       const name = requireText(input.account, '账户', 40)
@@ -1789,19 +2087,40 @@ export class CashbookStore {
   /**
    * 统计某分类/某账户在一段半开区间 [start, endExclusive) 内的支出合计（排除余额校准与应收应付）。
    * category='*' 表示全部分类；account='' 表示全部账户。
+   * v0.7.0：拆分感知（按拆分行归属分类）+ 层级汇总（父分类预算自动包含子分类支出）。
    */
   #expenseForRange({ category, account, start, endExclusive }) {
-    const where = [`voided_at IS NULL`, `kind = 'expense'`, `source NOT IN ('reconcile', 'iou')`, 'occurred_on >= ?', 'occurred_on < ?']
-    const params = [start, endExclusive]
-    if (category !== '*') {
-      where.push('category = ?')
-      params.push(category)
+    if (category === '*') {
+      const where = [`voided_at IS NULL`, `kind = 'expense'`, `source NOT IN ('reconcile', 'iou')`, 'occurred_on >= ?', 'occurred_on < ?']
+      const params = [start, endExclusive]
+      if (account) {
+        where.push('account_id = (SELECT id FROM accounts WHERE name = ?)')
+        params.push(account)
+      }
+      const row = this.db.prepare(`SELECT COALESCE(SUM(amount_cents), 0) AS total FROM transactions WHERE ${where.join(' AND ')}`).get(...params)
+      return row?.total ?? 0
     }
-    if (account) {
-      where.push('account_id = (SELECT id FROM accounts WHERE name = ?)')
-      params.push(account)
-    }
-    const row = this.db.prepare(`SELECT COALESCE(SUM(amount_cents), 0) AS total FROM transactions WHERE ${where.join(' AND ')}`).get(...params)
+    const cats = this.#categoryDescendants(category)
+    const placeholders = cats.map(() => '?').join(', ')
+    const accountSql = account ? ' AND account_id = (SELECT id FROM accounts WHERE name = ?)' : ''
+    const params = [start, endExclusive, ...cats]
+    if (account) params.push(account)
+    params.push(start, endExclusive, ...cats)
+    if (account) params.push(account)
+    const row = this.db.prepare(`
+      SELECT COALESCE(SUM(amt), 0) AS total FROM (
+        SELECT s.amount_cents AS amt
+        FROM transaction_splits s JOIN transactions t ON t.id = s.tx_id
+        WHERE t.voided_at IS NULL AND t.kind = 'expense' AND t.source NOT IN ('reconcile', 'iou')
+          AND t.occurred_on >= ? AND t.occurred_on < ? AND s.category IN (${placeholders})${accountSql.replace('account_id', 't.account_id')}
+        UNION ALL
+        SELECT t.amount_cents AS amt
+        FROM transactions t
+        WHERE t.voided_at IS NULL AND t.kind = 'expense' AND t.source NOT IN ('reconcile', 'iou')
+          AND t.occurred_on >= ? AND t.occurred_on < ? AND t.category IN (${placeholders})${accountSql.replace('account_id', 't.account_id')}
+          AND NOT EXISTS (SELECT 1 FROM transaction_splits s WHERE s.tx_id = t.id)
+      )
+    `).get(...params)
     return row?.total ?? 0
   }
 
@@ -2702,23 +3021,43 @@ export class CashbookStore {
     const nextStart = m === 12 ? `${y + 1}-01-01` : `${y}-${String(m + 1).padStart(2, '0')}-01`
     const prevMonth = addMonths(target, -1)
     const prevStart = `${prevMonth}-01`
+    // 拆分感知：有拆分的交易按拆分行归属分类，未拆分的按交易分类。
     const query = (s, e) => this.db.prepare(`
-      SELECT category, SUM(amount_cents) AS total_cents, COUNT(*) AS cnt
-      FROM transactions
-      WHERE ${ACTIVE} AND kind = 'expense' AND source NOT IN ('reconcile', 'iou')
-        AND occurred_on >= ? AND occurred_on < ?
+      SELECT category, SUM(amt) AS total_cents, COUNT(*) AS cnt FROM (
+        SELECT sp.category AS category, sp.amount_cents AS amt
+        FROM transaction_splits sp JOIN transactions t ON t.id = sp.tx_id
+        WHERE t.voided_at IS NULL AND t.kind = 'expense' AND t.source NOT IN ('reconcile', 'iou')
+          AND t.occurred_on >= ? AND t.occurred_on < ?
+        UNION ALL
+        SELECT t.category AS category, t.amount_cents AS amt
+        FROM transactions t
+        WHERE t.voided_at IS NULL AND t.kind = 'expense' AND t.source NOT IN ('reconcile', 'iou')
+          AND t.occurred_on >= ? AND t.occurred_on < ?
+          AND NOT EXISTS (SELECT 1 FROM transaction_splits sp WHERE sp.tx_id = t.id)
+      )
       GROUP BY category
-    `).all(s, e)
+    `).all(s, e, s, e)
     const curRows = query(start, nextStart)
     const prevRows = query(prevStart, start)
     const prevMap = new Map(prevRows.map((r) => [r.category, r.total_cents]))
     const totalCents = curRows.reduce((acc, r) => acc + r.total_cents, 0)
+    const parentMap = new Map(this.db.prepare('SELECT name, parent FROM categories').all().map((c) => [c.name, c.parent ?? '']))
+    const rootOf = (name) => {
+      let cur = name
+      const seen = new Set()
+      while (parentMap.get(cur) && !seen.has(cur)) {
+        seen.add(cur)
+        cur = parentMap.get(cur)
+      }
+      return cur
+    }
     const categories = curRows
       .map((r) => {
         const prev = prevMap.get(r.category) ?? 0
         const change = r.total_cents - prev
         return {
           category: r.category,
+          parent: parentMap.get(r.category) ?? '',
           expense_cents: r.total_cents,
           expense_yuan: formatCents(r.total_cents),
           count: r.cnt,
@@ -2732,11 +3071,32 @@ export class CashbookStore {
         }
       })
       .sort((a, b) => b.expense_cents - a.expense_cents || a.category.localeCompare(b.category))
+    // 层级向上汇总（rollup）：把子分类金额归并到根分类，例如 日用 → 购物。
+    const rollupMap = new Map()
+    for (const c of categories) {
+      const root = rootOf(c.category)
+      const entry = rollupMap.get(root) ?? { category: root, expense_cents: 0, count: 0, children: new Set() }
+      entry.expense_cents += c.expense_cents
+      entry.count += c.count
+      if (root !== c.category) entry.children.add(c.category)
+      rollupMap.set(root, entry)
+    }
+    const rollup = [...rollupMap.values()]
+      .map((r) => ({
+        category: r.category,
+        expense_cents: r.expense_cents,
+        expense_yuan: formatCents(r.expense_cents),
+        count: r.count,
+        share_percent: totalCents > 0 ? Math.round((r.expense_cents / totalCents) * 1000) / 10 : 0,
+        children: [...r.children],
+      }))
+      .sort((a, b) => b.expense_cents - a.expense_cents || a.category.localeCompare(b.category))
     return {
       month: target,
       expense_cents: totalCents,
       expense_yuan: formatCents(totalCents),
       categories,
+      rollup,
     }
   }
 
@@ -2842,19 +3202,58 @@ export class CashbookStore {
       return acc
     }, { income_cents: 0, expense_cents: 0, expense_count: 0, income_count: 0 })
     const catRows = this.db.prepare(`
-      SELECT category, SUM(amount_cents) AS total_cents, COUNT(*) AS cnt
-      FROM transactions
-      WHERE ${ACTIVE} AND kind = 'expense' AND source NOT IN ('reconcile', 'iou')
-        AND occurred_on >= ? AND occurred_on < ?
+      SELECT category, SUM(amt) AS total_cents, COUNT(*) AS cnt FROM (
+        SELECT sp.category AS category, sp.amount_cents AS amt
+        FROM transaction_splits sp JOIN transactions t ON t.id = sp.tx_id
+        WHERE t.voided_at IS NULL AND t.kind = 'expense' AND t.source NOT IN ('reconcile', 'iou')
+          AND t.occurred_on >= ? AND t.occurred_on < ?
+        UNION ALL
+        SELECT t.category AS category, t.amount_cents AS amt
+        FROM transactions t
+        WHERE t.voided_at IS NULL AND t.kind = 'expense' AND t.source NOT IN ('reconcile', 'iou')
+          AND t.occurred_on >= ? AND t.occurred_on < ?
+          AND NOT EXISTS (SELECT 1 FROM transaction_splits sp WHERE sp.tx_id = t.id)
+      )
       GROUP BY category ORDER BY total_cents DESC, category ASC
-    `).all(yearStart, nextYearStart)
+    `).all(yearStart, nextYearStart, yearStart, nextYearStart)
+    const parentMap = new Map(this.db.prepare('SELECT name, parent FROM categories').all().map((c) => [c.name, c.parent ?? '']))
     const categories = catRows.map((r) => ({
       category: r.category,
+      parent: parentMap.get(r.category) ?? '',
       expense_cents: r.total_cents,
       expense_yuan: formatCents(r.total_cents),
       count: r.cnt,
       share_percent: totals.expense_cents > 0 ? Math.round((r.total_cents / totals.expense_cents) * 1000) / 10 : 0,
     }))
+    // 层级向上汇总（rollup）
+    const rootOf = (name) => {
+      let cur = name
+      const seen = new Set()
+      while (parentMap.get(cur) && !seen.has(cur)) {
+        seen.add(cur)
+        cur = parentMap.get(cur)
+      }
+      return cur
+    }
+    const rollupMap = new Map()
+    for (const c of categories) {
+      const root = rootOf(c.category)
+      const entry = rollupMap.get(root) ?? { category: root, expense_cents: 0, count: 0, children: new Set() }
+      entry.expense_cents += c.expense_cents
+      entry.count += c.count
+      if (root !== c.category) entry.children.add(c.category)
+      rollupMap.set(root, entry)
+    }
+    const rollup = [...rollupMap.values()]
+      .map((r) => ({
+        category: r.category,
+        expense_cents: r.expense_cents,
+        expense_yuan: formatCents(r.expense_cents),
+        count: r.count,
+        share_percent: totals.expense_cents > 0 ? Math.round((r.expense_cents / totals.expense_cents) * 1000) / 10 : 0,
+        children: [...r.children],
+      }))
+      .sort((a, b) => b.expense_cents - a.expense_cents || a.category.localeCompare(b.category))
     const merchants = this.merchantTop({ limit: 20, dateFrom: yearStart, dateTo: `${y}-12-31` })
     const netWorth = this.#netWorthAt(`${y}-12-31`)
     const budgetHistory = this.db.prepare(
@@ -2885,6 +3284,7 @@ export class CashbookStore {
         income_count: totals.income_count,
       },
       categories,
+      rollup,
       top_merchants: merchants.items,
       net_worth: netWorth,
       budgets: this.listBudgets(),
@@ -3024,6 +3424,84 @@ export class CashbookStore {
       budget_daily_burn_yuan: formatCents(dailyBurn),
       events,
       daily,
+    }
+  }
+
+  // ---------- 小票附件（v0.7.0） ----------
+
+  /** 读取全局设置（app_meta 键值表，供多账本管理器记录当前账本等）。 */
+  getMeta(key) {
+    const k = requireText(key, '设置键', 60)
+    const row = this.db.prepare('SELECT value FROM app_meta WHERE key = ?').get(k)
+    return row ? row.value : null
+  }
+
+  /** 写入全局设置（键不存在则新增，存在则覆盖）。 */
+  setMeta(key, value) {
+    const k = requireText(key, '设置键', 60)
+    this.db.prepare(`
+      INSERT INTO app_meta (key, value) VALUES (?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value
+    `).run(k, String(value))
+  }
+
+  /**
+   * 给交易添加小票附件（直接存进 SQLite BLOB，随账本一起备份）。
+   * 仅允许常见图片/PDF 扩展名，单文件上限 5 MB。
+   */
+  addAttachment({ txId, fileName, data }) {
+    const txKey = requireText(txId, '交易 id', 128)
+    const tx = this.#findTx(txKey)
+    if (!tx) throw new CashbookError('TX_NOT_FOUND', `找不到要添加附件的交易"${txKey}"`)
+    const name = requireText(fileName, '附件文件名', 120)
+    const ext = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1).toLowerCase() : ''
+    const MIME_BY_EXT = {
+      jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif', pdf: 'application/pdf',
+    }
+    const mimeType = MIME_BY_EXT[ext]
+    if (!mimeType) {
+      throw new CashbookError('ATTACHMENT_TYPE', `不支持的附件类型 ".${ext || '无扩展名'}"；仅支持 jpg / jpeg / png / webp / gif / pdf`)
+    }
+    const buf = Buffer.isBuffer(data) ? data : Buffer.from(data)
+    if (buf.length === 0) throw new CashbookError('ATTACHMENT_EMPTY', '附件内容为空')
+    if (buf.length > 5 * 1024 * 1024) throw new CashbookError('ATTACHMENT_TOO_LARGE', '附件超过大小上限（5 MB）')
+    const sha256 = createHash('sha256').update(buf).digest('hex')
+    const id = randomUUID()
+    const now = new Date().toISOString()
+    this.db.prepare(`
+      INSERT INTO attachments (id, tx_id, file_name, mime_type, size_bytes, sha256, data, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, tx.id, name, mimeType, buf.length, sha256, buf, now)
+    return { id, tx_id: tx.id, file_name: name, mime_type: mimeType, size_bytes: buf.length, sha256, created_at: now }
+  }
+
+  /** 列出附件元数据（不返回二进制内容）；可按交易 id 过滤。 */
+  listAttachments({ txId } = {}) {
+    let rows
+    if (txId !== undefined) {
+      const tx = this.#findTx(txId)
+      if (!tx) throw new CashbookError('TX_NOT_FOUND', `找不到交易"${String(txId)}"`)
+      rows = this.db.prepare('SELECT id, tx_id, file_name, mime_type, size_bytes, sha256, created_at FROM attachments WHERE tx_id = ? ORDER BY created_at ASC').all(tx.id)
+    } else {
+      rows = this.db.prepare('SELECT id, tx_id, file_name, mime_type, size_bytes, sha256, created_at FROM attachments ORDER BY created_at DESC LIMIT 100').all()
+    }
+    return rows
+  }
+
+  /** 读取附件元数据与二进制内容（供看板/工具展示）。 */
+  getAttachment({ id }) {
+    const key = requireText(id, '附件 id', 64)
+    const row = this.db.prepare('SELECT * FROM attachments WHERE id = ?').get(key)
+    if (!row) throw new CashbookError('ATTACHMENT_NOT_FOUND', `找不到附件"${key}"`)
+    return {
+      id: row.id,
+      tx_id: row.tx_id,
+      file_name: row.file_name,
+      mime_type: row.mime_type,
+      size_bytes: row.size_bytes,
+      sha256: row.sha256,
+      created_at: row.created_at,
+      data: Buffer.from(row.data),
     }
   }
 

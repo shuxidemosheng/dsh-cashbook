@@ -21,7 +21,7 @@
 import path from 'node:path'
 import os from 'node:os'
 import Schema from '@deepseek-ai/schemastery'
-import { CashbookStore } from './src/store.js'
+import { LedgerManager } from './src/ledgers.js'
 import { buildCashbookTools, needsApproval, buildApprovalPrompt } from './src/tools.js'
 import {
   OVERVIEW_API_PATH,
@@ -65,10 +65,19 @@ export function apply(ctx, config = {}) {
   const configuredPath = typeof config.dbPath === 'string' ? config.dbPath.trim() : ''
   const dbPath = configuredPath || path.join(homeDir, 'cashbook', 'cashbook.sqlite')
 
-  const store = new CashbookStore({ dbPath })
+  // v0.7.0：多账本。LedgerManager 管理多个独立 SQLite 账本，store 代理每次调用都转发到“当前激活账本”，
+  // 因此所有工具、审批、HTTP 看板无需感知账本切换；切换账本由 cashbook_ledger 工具完成。
+  const manager = new LedgerManager({ dbPath })
+  const store = new Proxy({}, {
+    get(_target, prop) {
+      const current = manager.current()
+      const value = current[prop]
+      return typeof value === 'function' ? value.bind(current) : value
+    },
+  })
 
-  // 注册 14 个 cashbook_* 工具（工具 schema 与 execute 实现见 src/tools.js）。
-  const tools = buildCashbookTools(store)
+  // 注册 22 个 cashbook_* 工具（工具 schema 与 execute 实现见 src/tools.js）。
+  const tools = buildCashbookTools(store, { ledgers: manager })
   for (const tool of tools) {
     ctx.tools.register(tool)
   }
@@ -112,7 +121,7 @@ export function apply(ctx, config = {}) {
   // 写法遵循官方文档：传给 ctx.effect 的函数在插件挂载时立即执行一次，其【返回的函数】在卸载时执行。
   ctx.effect(() => {
     return () => {
-      store.close()
+      manager.close()
     }
   })
 

@@ -14,9 +14,10 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { CashbookStore } from '../src/store.js'
-import { CashbookError, localTodayIso } from '../src/money.js'
+import { CashbookError, localTodayIso, convertToBaseCents } from '../src/money.js'
 import { buildAnnualWorkbook, buildAnnualHtml } from '../src/report.js'
 import { readXlsxRows } from '../src/import.js'
+import { LedgerManager } from '../src/ledgers.js'
 
 /** 造一个建好三类典型账户的内存账本，方便每个用例直接记账。 */
 function makeStore() {
@@ -1046,4 +1047,250 @@ test('v0.6.0 现金流预测：定期规则、信用卡还款日、预算摊平�
   } finally {
     store.close()
   }
+})
+
+test('v0.7.0 多币种与标签：USD 按汇率精确换算、标签过滤与更新', () => {
+  const store = makeStore()
+  try {
+    // 汇率换算纯整数：100.00 USD × 7.28 = 728.00 元
+    assert.equal(convertToBaseCents(10000, '7.28'), 72800)
+    assert.equal(convertToBaseCents(100, '0.1385'), 14, '13.85 分四舍五入到 14 分')
+
+    const rec = store.recordTransaction({
+      kind: 'expense', currency: 'usd', originalAmountCents: 10000, exchangeRate: '7.28',
+      account: '招行储蓄卡', category: '旅行', merchant: 'US Hotel', tags: ['出差', '日本', '出差'],
+      idempotencyKey: 'fx-1', occurredOn: '2027-01-10',
+    })
+    assert.equal(rec.transaction.currency, 'USD')
+    assert.equal(rec.transaction.original_amount_cents, 10000)
+    assert.equal(rec.transaction.original_amount_yuan, '100.00')
+    assert.equal(rec.transaction.exchange_rate, '7.28')
+    assert.equal(rec.transaction.amount_cents, 72800, '入账金额为换算后人民币分')
+    assert.deepEqual(rec.transaction.tags, ['出差', '日本'], '标签去重且保序')
+    assert.equal(balanceOf(store, '招行储蓄卡'), 1000000 - 72800)
+    assert.equal(store.summary({ month: '2027-01' }).expense_cents, 72800)
+
+    // 标签过滤
+    assert.equal(store.query({ tag: '出差' }).count, 1)
+    assert.equal(store.query({ tag: '不存在' }).count, 0)
+    // 更新标签（整体替换）
+    const upd = store.updateTransaction({ id: rec.transaction.id, patch: { tags: ['日本'] } })
+    assert.deepEqual(upd.transaction.tags, ['日本'])
+    assert.equal(store.query({ tag: '出差' }).count, 0)
+    assert.equal(store.query({ tag: '日本' }).count, 1)
+
+    // 校验：缺汇率、外币转账、外币拆分、非法币种
+    assert.throws(
+      () => store.recordTransaction({ kind: 'expense', currency: 'USD', originalAmountCents: 100, account: '招行储蓄卡', idempotencyKey: 'fx-bad1' }),
+      (e) => e.code === 'INVALID_RATE',
+    )
+    assert.throws(
+      () => store.recordTransaction({ kind: 'transfer', currency: 'USD', originalAmountCents: 100, exchangeRate: '7.28', fromAccount: '招行储蓄卡', toAccount: '招行信用卡', idempotencyKey: 'fx-bad2' }),
+      (e) => e.code === 'INVALID_PARAM',
+    )
+    assert.throws(
+      () => store.recordTransaction({ kind: 'expense', currency: 'USD', originalAmountCents: 100, exchangeRate: '7.28', account: '招行储蓄卡', idempotencyKey: 'fx-bad3', splits: [{ category: '餐饮', amountCents: 50 }, { category: '交通', amountCents: 50 }] }),
+      (e) => e.code === 'INVALID_PARAM',
+    )
+    assert.throws(
+      () => store.recordTransaction({ kind: 'expense', currency: 'RMB1', amountCents: 100, account: '招行储蓄卡', idempotencyKey: 'fx-bad4' }),
+      (e) => e.code === 'INVALID_PARAM',
+    )
+  } finally {
+    store.close()
+  }
+})
+
+test('v0.7.0 交易拆分与层级分类：小票拆分类、父分类预算与报表向上汇总', () => {
+  const store = makeStore()
+  try {
+    // 内置层级：日用 → 购物
+    const daily = store.listCategories().find((c) => c.name === '日用')
+    assert.ok(daily && daily.parent === '购物')
+
+    // 超市小票 300 元拆成 餐饮 200 + 日用 100
+    const rec = store.recordTransaction({
+      kind: 'expense', amountCents: 30000, account: '招行储蓄卡', merchant: '超市',
+      splits: [{ category: '餐饮', amountCents: 20000 }, { category: '日用', amountCents: 10000, note: '纸巾' }],
+      idempotencyKey: 'split-1', occurredOn: '2027-01-10',
+    })
+    assert.equal(rec.transaction.amount_cents, 30000)
+    assert.equal(rec.transaction.category, '餐饮')
+    assert.equal(rec.transaction.splits.length, 2)
+    assert.equal(rec.transaction.splits[1].category, '日用')
+    assert.equal(rec.transaction.splits[1].amount_yuan, '100.00')
+
+    const sum = store.summary({ month: '2027-01' })
+    assert.equal(sum.expense_cents, 30000, '总支出仍是小票总额，不重复计算')
+    const cats = Object.fromEntries(sum.categories.map((c) => [c.category, c]))
+    assert.equal(cats['餐饮'].expense_cents, 20000)
+    assert.equal(cats['日用'].expense_cents, 10000)
+    assert.equal(cats['日用'].parent, '购物')
+
+    // 预算：分类预算按拆分行归属；父分类“购物”预算自动包含子分类“日用”
+    store.setBudget({ category: '餐饮', amountCents: 25000 })
+    store.setBudget({ category: '购物', amountCents: 15000 })
+    store.setBudget({ category: '日用', amountCents: 5000 })
+    const budgets = store.summary({ month: '2027-01' }).budgets
+    const foodB = budgets.find((b) => b.category === '餐饮')
+    const shopB = budgets.find((b) => b.category === '购物')
+    const dailyB = budgets.find((b) => b.category === '日用')
+    assert.equal(foodB.spent_cents, 20000)
+    assert.equal(shopB.spent_cents, 10000, '父分类预算包含子分类支出')
+    assert.equal(dailyB.spent_cents, 10000)
+    assert.equal(dailyB.alert_level, 'exceeded')
+
+    // 报表分类占比与向上汇总（rollup）
+    const bd = store.categoryBreakdown({ month: '2027-01' })
+    const rollShop = bd.rollup.find((r) => r.category === '购物')
+    assert.ok(rollShop && rollShop.expense_cents === 10000 && rollShop.children.includes('日用'))
+    assert.equal(bd.rollup.find((r) => r.category === '餐饮').expense_cents, 20000)
+
+    // 分类查询：父分类查询命中子分类拆分；拆分分类也可直接查
+    assert.equal(store.query({ category: '日用' }).count, 1)
+    assert.equal(store.query({ category: '购物' }).count, 1)
+    assert.equal(store.query({ category: '餐饮' }).count, 1)
+
+    // 层级分类自定义与校验
+    const added = store.addCategory({ name: '咖啡', kind: 'expense', parent: '餐饮', aliases: ['拿铁'] })
+    assert.equal(added.parent, '餐饮')
+    assert.equal(store.listCategories().find((c) => c.name === '咖啡').parent, '餐饮')
+    assert.throws(() => store.addCategory({ name: '餐饮', kind: 'expense', parent: '咖啡' }), (e) => e.code === 'CATEGORY_CYCLE')
+    assert.throws(() => store.addCategory({ name: '孤儿', kind: 'expense', parent: '不存在父级' }), (e) => e.code === 'CATEGORY_NOT_FOUND')
+    assert.throws(() => store.addCategory({ name: '错类型', kind: 'income', parent: '餐饮' }), (e) => e.code === 'CATEGORY_KIND_CONFLICT')
+
+    // 修改已拆分交易的金额必须同时给新 splits；单元素 splits 被拒绝；传 [] 可清除拆分
+    assert.throws(
+      () => store.updateTransaction({ id: rec.transaction.id, patch: { amountCents: 31000 } }),
+      (e) => e.code === 'INVALID_PARAM',
+    )
+    assert.throws(
+      () => store.updateTransaction({ id: rec.transaction.id, patch: { splits: [{ category: '餐饮', amountCents: 30000 }] } }),
+      (e) => e.code === 'INVALID_PARAM',
+    )
+    const cleared = store.updateTransaction({ id: rec.transaction.id, patch: { splits: [] } })
+    assert.equal(cleared.transaction.splits.length, 0)
+    // 清除拆分后，报表回到交易本身的分类（餐饮）
+    const afterClear = store.summary({ month: '2027-01' })
+    assert.equal(afterClear.categories.find((c) => c.category === '餐饮').expense_cents, 30000)
+  } finally {
+    store.close()
+  }
+})
+
+test('v0.7.0 多人分摊：300 元三人分摊 → 自己支出 100 + 两笔应收各 100', () => {
+  const store = makeStore()
+  try {
+    const rec = store.recordTransaction({
+      kind: 'expense', amountCents: 30000, account: '微信零钱', category: '餐饮', merchant: '海底捞',
+      splitWith: [{ name: '张三', amountCents: 10000 }, { name: '李四', amountCents: 10000 }],
+      idempotencyKey: 'aa-1', occurredOn: '2027-01-10',
+    })
+    assert.equal(rec.transaction.amount_cents, 10000, '自己承担的 100 元记为支出')
+    assert.equal(rec.splitIous.length, 2)
+    assert.deepEqual(rec.splitIous.map((i) => i.counterparty).sort(), ['张三', '李四'])
+    assert.ok(rec.splitIous.every((i) => i.amount_cents === 10000 && i.kind === 'receivable'))
+    // 账户实际流出 300 元；支出统计只算自己 100 元
+    assert.equal(balanceOf(store, '微信零钱'), 50000 - 30000)
+    assert.equal(store.summary({ month: '2027-01' }).expense_cents, 10000)
+    const ious = store.listIous({ status: 'open' })
+    assert.equal(ious.items.length, 2)
+    assert.equal(ious.summary.receivable_remaining_cents, 20000)
+
+    // 收回张三的 100 元：余额回到 300 元，应收剩余 100 元
+    store.settleIou({ id: rec.splitIous[0].id, amountCents: 10000, account: '微信零钱', occurredOn: '2027-01-10' })
+    assert.equal(balanceOf(store, '微信零钱'), 30000)
+    assert.equal(store.listIous({ status: 'open' }).summary.receivable_remaining_cents, 10000)
+
+    // 校验：其他人份额合计必须小于总额；收入/外币不支持分摊；重名拒绝
+    assert.throws(
+      () => store.recordTransaction({
+        kind: 'expense', amountCents: 20000, account: '微信零钱', idempotencyKey: 'aa-bad1',
+        splitWith: [{ name: '张三', amountCents: 20000 }],
+      }),
+      (e) => e.code === 'INVALID_PARAM',
+    )
+    assert.throws(
+      () => store.recordTransaction({
+        kind: 'income', amountCents: 20000, account: '微信零钱', idempotencyKey: 'aa-bad2',
+        splitWith: [{ name: '张三', amountCents: 5000 }],
+      }),
+      (e) => e.code === 'INVALID_PARAM',
+    )
+    assert.throws(
+      () => store.recordTransaction({
+        kind: 'expense', amountCents: 20000, account: '微信零钱', idempotencyKey: 'aa-bad3',
+        splitWith: [{ name: '张三', amountCents: 5000 }, { name: '张三', amountCents: 5000 }],
+      }),
+      (e) => e.code === 'INVALID_PARAM',
+    )
+  } finally {
+    store.close()
+  }
+})
+
+test('v0.7.0 小票附件：添加/列出/读取、类型与大小校验', () => {
+  const store = makeStore()
+  try {
+    const tx = store.recordTransaction({
+      kind: 'expense', amountCents: 3258, account: '微信零钱', category: '餐饮', merchant: '星巴克',
+      idempotencyKey: 'att-1', occurredOn: '2027-01-10',
+    })
+    const data = Buffer.from([0x89, 0x50, 0x4E, 0x47, 1, 2, 3, 4])
+    const added = store.addAttachment({ txId: tx.transaction.id, fileName: 'receipt.png', data })
+    assert.equal(added.mime_type, 'image/png')
+    assert.equal(added.size_bytes, data.length)
+    assert.equal(added.tx_id, tx.transaction.id)
+
+    const list = store.listAttachments({ txId: tx.transaction.id })
+    assert.equal(list.length, 1)
+    assert.equal(list[0].file_name, 'receipt.png')
+    assert.equal(list[0].data, undefined, '列表不返回二进制内容')
+    const full = store.getAttachment({ id: added.id })
+    assert.ok(Buffer.isBuffer(full.data) && full.data.equals(data))
+
+    assert.throws(() => store.addAttachment({ txId: tx.transaction.id, fileName: 'evil.exe', data }), (e) => e.code === 'ATTACHMENT_TYPE')
+    assert.throws(() => store.addAttachment({ txId: tx.transaction.id, fileName: 'empty.png', data: Buffer.alloc(0) }), (e) => e.code === 'ATTACHMENT_EMPTY')
+    assert.throws(() => store.addAttachment({ txId: 'missing-tx', fileName: 'a.png', data }), (e) => e.code === 'TX_NOT_FOUND')
+    assert.throws(() => store.getAttachment({ id: 'missing' }), (e) => e.code === 'ATTACHMENT_NOT_FOUND')
+  } finally {
+    store.close()
+  }
+})
+
+test('v0.7.0 多账本：独立数据库、切换隔离与数据保留', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'cashbook-ledgers-'))
+  const manager = new LedgerManager({ dbPath: path.join(dir, 'main.sqlite') })
+  try {
+    const main = manager.current()
+    main.createAccount({ name: '现金', type: 'cash', initialBalanceCents: 10000 })
+    main.recordTransaction({ kind: 'expense', amountCents: 1000, account: '现金', category: '餐饮', idempotencyKey: 'l-1' })
+
+    const created = manager.createLedger({ name: '家庭账本' })
+    assert.ok(created.id && created.file_name.startsWith('cashbook-ledger-'))
+    assert.equal(manager.listLedgers().length, 2)
+    assert.equal(manager.listLedgers().find((l) => l.id === 'default').active, true)
+
+    manager.useLedger({ name: '家庭账本' })
+    const family = manager.current()
+    assert.equal(family.listAccounts().length, 0, '新账本与默认账本完全隔离')
+    family.createAccount({ name: '家庭卡', type: 'bank', initialBalanceCents: 500000 })
+    family.recordTransaction({ kind: 'expense', amountCents: 2000, account: '家庭卡', category: '餐饮', idempotencyKey: 'l-2' })
+
+    manager.useLedger({ name: '默认账本' })
+    const accounts = manager.current().listAccounts().map((a) => a.name)
+    assert.deepEqual(accounts, ['现金'])
+    assert.equal(manager.current().summary({ month: localTodayIso().slice(0, 7) }).expense_cents, 1000)
+
+    manager.useLedger({ name: '家庭账本' })
+    assert.equal(manager.current().listAccounts().find((a) => a.name === '家庭卡').balance_cents, 498000)
+    assert.equal(manager.activeId(), created.id)
+
+    assert.throws(() => manager.createLedger({ name: '家庭账本' }), (e) => e.code === 'LEDGER_EXISTS')
+    assert.throws(() => manager.useLedger({ name: '不存在账本' }), (e) => e.code === 'LEDGER_NOT_FOUND')
+    assert.throws(() => manager.createLedger({ name: '' }), (e) => e.code === 'INVALID_PARAM')
+  } finally {
+    manager.close()
+  }
+  assert.throws(() => manager.listLedgers(), (e) => e.code === 'LEDGER_CLOSED')
 })

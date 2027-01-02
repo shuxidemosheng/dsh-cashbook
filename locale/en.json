@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Feiyu Wallet (dsh-cashbook)",
-    "description": "Local personal ledger, accounts, credit-card statements, receivables/payables, budgets and bill reminders, reports and cash-flow forecast. Writes require approval; data stays on your machine."
+    "description": "Local personal ledger with multiple ledgers, currencies, tags, splits, receivables/payables, credit-card statements, budgets, reminders, reports and cash-flow forecast. Writes require approval; data stays on your machine."
   }
 }

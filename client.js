@@ -827,17 +827,17 @@ window.__ModuleLoader__.load({
                       h('div', { key: tx.id, style: S.row },
                         h('div', null,
                           h('div', { style: { fontWeight: 550 } },
-                            `${tx.category}${tx.merchant ? ' · ' + tx.merchant : ''}`),
+                            `${tx.category}${tx.merchant ? ' · ' + tx.merchant : ''}${Array.isArray(tx.tags) && tx.tags.length > 0 ? ' #' + tx.tags.join(' #') : ''}`),
                           h('div', { style: S.muted },
                             tx.kind === 'transfer'
                               ? `${tx.occurred_on} · ${tx.from_account} → ${tx.to_account}`
-                              : `${tx.occurred_on} · ${tx.account}`)),
+                              : `${tx.occurred_on} · ${tx.account}${Array.isArray(tx.splits) && tx.splits.length > 0 ? ` · 拆分：${tx.splits.map((s) => `${s.category} ${fmtCents(s.amount_cents)}`).join(' + ')}` : ''}`)),
                         h('div', {
                           style: {
                             fontWeight: 650,
                             color: tx.kind === 'expense' ? '#ef4444' : tx.kind === 'income' ? '#22c55e' : undefined,
                           },
-                        }, `${tx.kind === 'expense' ? '-' : tx.kind === 'income' ? '+' : ''}¥${fmtCents(tx.amount_cents)}`)),
+                        }, `${tx.kind === 'expense' ? '-' : tx.kind === 'income' ? '+' : ''}¥${fmtCents(tx.amount_cents)}${tx.currency && tx.currency !== 'CNY' ? `（${tx.currency} ${tx.original_amount_yuan}）` : ''}`)),
                     ),
               ),
             )

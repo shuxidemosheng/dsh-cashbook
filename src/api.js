@@ -73,6 +73,7 @@ export function buildOverviewPayload(store, options = {}) {
     // v0.6.0：趋势、分类占比与环比、商户 Top5、净资产曲线、现金流预测、预算变更历史（只读）
     trend: store.monthlyTrend({ months, endMonth: month }),
     categories: breakdown.categories,
+    category_rollup: breakdown.rollup,
     top_merchants: merchants.items,
     net_worth: store.netWorthSeries({ months, endMonth: month }),
     forecast: store.forecast({ days: 30 }),
